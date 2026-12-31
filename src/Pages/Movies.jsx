@@ -1,5 +1,5 @@
 import React from "react";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { movieAPI } from "../Services/api";
 import { movie_trailer_1, movie_trailer_2 } from "../Services/api";
@@ -7,7 +7,7 @@ import SearchBar from "../Components/SearchBar";
 import { Link } from "react-router-dom";
 import CastCard from "../Components/CastCard";
 import AllMoviesPage from "./AllMoviesPage";
-import SourceSelectModal from "../Components/SourceSelectModal";
+import MoreLikeThis from "../Components/MoreLikeThis";
 import { Play } from "lucide-react";
 import { Film } from "lucide-react";
 import { Plus } from "lucide-react";
@@ -25,20 +25,6 @@ function Movies(props) {
   const [cast, setCast] = useState([]);
   const [movieCert, setMovieCert] = useState("");
   const [trailer, setTrailer] = useState([]);
-  const [sourceOpen, setSourceOpen] = useState(false);
-  const playButtonRef = useRef(null);
-  const sourceWasOpenRef = useRef(false);
-
-  useEffect(() => {
-    if (sourceOpen) {
-      sourceWasOpenRef.current = true;
-      return;
-    }
-    if (sourceWasOpenRef.current) {
-      sourceWasOpenRef.current = false;
-      playButtonRef.current?.focus();
-    }
-  }, [sourceOpen]);
 
   useEffect(() => {
     getMovie_details();
@@ -143,12 +129,12 @@ function Movies(props) {
 
                       <div className="grid md:grid-cols-2 lg:grid-cols-[1fr_auto_1fr] lg:w-[42%] max-sm:gap-3 sm:gap-4 mb-5 ml-3 md:ml-0 mt-4 md:mt-5 lg:mt-7">
                         <button
-                          ref={playButtonRef}
                           type="button"
-                          onClick={() => setSourceOpen(true)}
+                          onClick={() => {
+                            const watchPath = `/movie/${movieDetails.id || id}/watch`;
+                            navigate(watchPath);
+                          }}
                           className="md:flex-1 text-left rounded-[10px] focus:outline-none focus-visible:ring-4 focus-visible:ring-cyan-300/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
-                          aria-haspopup="dialog"
-                          aria-expanded={sourceOpen}
                         >
                           <span className="flex items-center gap-3 bg-gradient-to-r from-indigo-800 to-cyan-500 rounded-[10px] cursor-pointer px-4 py-2 text-[#f5f5f5] md:py-3 shadow-[0px_0px_5px_0px_rgba(40,_90,_216,_1)] uppercase font-bold hover:scale-[1.1] duration-100">
                             <Play />
@@ -308,7 +294,7 @@ function Movies(props) {
                   </div>
                   {/* ----------------------------------------------------------------------------------------------- */}
                   <div className="flex flex-col lg:flex-row gap-10 -ml-2 -mr-2 mt-5">
-                    <div className="flex-6">
+                    <div className="flex-6 min-w-0">
                       <div className="border rounded-lg border-[#2b417a69] bg-[#0a0f22d1] px-5 py-3 h-fit">
                         <h2 className="flex items-center gap-2 text-xl lg:text-2xl font-bold mb-4">
                           <Summary color="magenta" />
@@ -328,7 +314,7 @@ function Movies(props) {
                       </div>
 
                       <div className="mb-20 scrollhide">
-                        <div className="grid grid-cols-3 md:grid-cols-6  gap-4">
+                        <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-3">
                           {cast.slice(0, 6).map((casting) => (
                             <div
                               key={casting.id}
@@ -348,6 +334,18 @@ function Movies(props) {
                           ))}
                         </div>
                       </div>
+                      <MoreLikeThis
+                        seed={{
+                          id: Number(movieDetails.id || id),
+                          mediaType: "movie",
+                          title: movieDetails.title || "",
+                          genreIds: (movieDetails.genres || []).map((genre) => genre.id),
+                          language: movieDetails.original_language || "",
+                          countries:
+                            movieDetails.production_countries?.map((c) => c.iso_3166_1) || [],
+                          collectionId: movieDetails.belongs_to_collection?.id || null,
+                        }}
+                      />
                     </div>
                     <div className="flex-2 hidden lg:flex flex-col items-start gap-10 sticky top-5 self-start">
                       <div className="img-skeleton w-50 h-[300px] md:w-60 md:h-[360px] rounded-2xl">
@@ -376,17 +374,6 @@ function Movies(props) {
             </div>
           </div>
         </div>
-        <SourceSelectModal
-          open={sourceOpen}
-          onClose={() => setSourceOpen(false)}
-          onSelect={(source) => {
-            setSourceOpen(false);
-            const watchPath = `/movie/${movieDetails.id || id}/watch`;
-            const sourceParam =
-              source === "vidnest" ? "?source=2" : source === "netnaija" ? "?source=3" : "";
-            navigate(`${watchPath}${sourceParam}`);
-          }}
-        />
       </>
     );
   }

@@ -220,15 +220,15 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
         item {
             SettingsCard {
                 InfoRow(
-                    title = "Server List 1",
-                    description = "Recommended. Works with movies and TV shows, and offers multiple players.",
+                    title = "Server 1",
+                    description = "Recommended. Works with movies and TV shows, with automatic stream selection.",
                     tag = "Default",
                 )
                 Spacer(Modifier.height(14.dp))
                 InfoRow(
-                    title = "Server List 2",
-                    description = "Alternative source for movies. TV shows are only available on Server List 1.",
-                    tag = "Movies",
+                    title = "Server 2",
+                    description = "Alternative source for movies and TV shows.",
+                    tag = "Backup",
                 )
             }
         }

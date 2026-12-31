@@ -24,6 +24,13 @@ import {
 // on demand, keeps it in its own chunk.
 let hlsModulePromise = null;
 
+// A silent network/proxy stall can leave a progressive MP4 element in
+// waiting/stalled without a fatal media error. Give the stream a normal
+// buffering window first, then self-heal before the user has to refresh.
+const STALL_NO_PROGRESS_MS = 20_000;
+const STALL_RECOVERY_THROTTLE_MS = 18_000;
+const STALL_HEALTHY_RESET_MS = 60_000;
+
 const loadHls = () => {
   if (!hlsModulePromise) {
     hlsModulePromise = import("hls.js")
@@ -50,6 +57,7 @@ const makeSnapshot = () => ({
   isLive: false,
   qualities: [],
   quality: -1,
+  activeQualityHeight: 0,
   audioTracks: [],
   audioTrack: -1,
   textTracks: [],
@@ -100,11 +108,14 @@ export function usePlaybackEngine({
   onFatalError,
   mediaId,
   originalLanguage = "",
+  autoMode = false,
 }) {
   const videoRef = useRef(null);
   const hlsRef = useRef(null);
   const dashRef = useRef(null);
   const profileRef = useRef(profile);
+  const autoModeRef = useRef(autoMode);
+  autoModeRef.current = autoMode;
   const onFatalRef = useRef(onFatalError);
   const sourceRef = useRef(source);
   const mediaIdRef = useRef(mediaId);
@@ -122,9 +133,18 @@ export function usePlaybackEngine({
   const candidatesRef = useRef([]);
   const candidateIndexRef = useRef(0);
   const mp4StreamsRef = useRef([]);
+  const manualQualityRef = useRef(false);
   const captionsLoadedRef = useRef(false);
   const externalTracksRef = useRef([]);
   const retryTimersRef = useRef(new Set());
+  const stallWatchRef = useRef({
+    lastTime: 0,
+    hasProgress: false,
+    noProgressSince: 0,
+    lastRecoveryAt: 0,
+    recoveryCount: 0,
+    healthySince: 0,
+  });
   const [snapshot, setSnapshot] = useState(makeSnapshot);
   const [resumedFrom, setResumedFrom] = useState(0);
   const [reloadToken, setReloadToken] = useState(0);
@@ -185,6 +205,7 @@ export function usePlaybackEngine({
       const nextIndex = candidateIndexRef.current + 1;
       if (nextIndex < candidates.length) {
         candidateIndexRef.current = nextIndex;
+        manualQualityRef.current = false;
         setSnapshot((previous) => ({
           ...previous,
           status: "loading",
@@ -328,18 +349,37 @@ export function usePlaybackEngine({
     }
 
     // Progressive MP4 has no adaptive ladder, so the quality menu switches the
-    // whole source URL while keeping the current playback position.
-    const target = mp4StreamsRef.current[quality];
-    if (target?.url) {
-      const index = (candidatesRef.current || []).findIndex(
-        (item) => item.url === target.url
-      );
-      if (index >= 0) {
-        candidateIndexRef.current = index;
-        fatalRef.current = false;
-        setSnapshot((previous) => ({ ...previous, quality }));
-        setCandidateToken((value) => value + 1);
+    // whole source URL while keeping the current playback position. Auto uses
+    // the first (best/default) stream in the quality list; manual choices stay
+    // on the selected resolution until the viewer switches back to Auto.
+    const streams = mp4StreamsRef.current || [];
+    const target = quality === -1 ? streams[0] : streams[quality];
+    if (!target?.url) {
+      if (quality === -1) {
+        manualQualityRef.current = false;
+        setSnapshot((previous) => ({ ...previous, quality: -1 }));
       }
+      return;
+    }
+    manualQualityRef.current = quality >= 0;
+    const candidateIndex = (candidatesRef.current || []).findIndex(
+      (item) => item.url === target.url
+    );
+    if (candidateIndex >= 0) {
+      if (candidateIndex === candidateIndexRef.current) {
+        setSnapshot((previous) => ({
+          ...previous,
+          quality: quality >= 0 ? quality : -1,
+        }));
+        return;
+      }
+      candidateIndexRef.current = candidateIndex;
+      fatalRef.current = false;
+      setSnapshot((previous) => ({
+        ...previous,
+        quality: quality >= 0 ? quality : -1,
+      }));
+      setCandidateToken((value) => value + 1);
     }
   }, []);
 
@@ -456,6 +496,137 @@ export function usePlaybackEngine({
     }));
     setReloadToken((value) => value + 1);
   }, []);
+
+  // Native <video> playback does not have HLS.js's segment retry loop. Monitor
+  // media-clock progress and recreate the current source at the saved position
+  // when a connection stalls silently. A third failed recovery walks the normal
+  // candidate/server fallback chain instead of looping forever.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return undefined;
+
+    const timer = window.setInterval(() => {
+      const stall = stallWatchRef.current;
+      const snapshot = snapshotRef.current;
+      const now = Date.now();
+
+      if (typeof document !== "undefined" && document.hidden) {
+        stall.lastTime = Number(video.currentTime) || 0;
+        stall.noProgressSince = 0;
+        return;
+      }
+
+      if (
+        !snapshot ||
+        snapshot.error ||
+        snapshot.status === "idle" ||
+        snapshot.status === "loading"
+      ) {
+        return;
+      }
+
+      if (
+        video.paused ||
+        video.ended ||
+        video.seeking ||
+        snapshot.isSeeking
+      ) {
+        stall.lastTime = Number(video.currentTime) || 0;
+        stall.noProgressSince = 0;
+        return;
+      }
+
+      const currentTime = Number(video.currentTime) || 0;
+      if (currentTime > 0.5) stall.hasProgress = true;
+
+      const previousTime = stall.lastTime;
+      if (previousTime <= 0 && currentTime > 0) {
+        stall.lastTime = currentTime;
+        return;
+      }
+
+      // A seek can move the clock backward or jump forward. Re-baseline instead
+      // of interpreting the difference as a stall.
+      if (Math.abs(currentTime - previousTime) > 1) {
+        stall.lastTime = currentTime;
+        stall.noProgressSince = 0;
+        return;
+      }
+
+      const advanced =
+        previousTime > 0 && Number.isFinite(currentTime) && currentTime - previousTime > 0.08;
+
+      if (advanced) {
+        stall.lastTime = currentTime;
+        stall.noProgressSince = 0;
+        if (!stall.healthySince) {
+          stall.healthySince = now;
+        } else if (
+          stall.recoveryCount > 0 &&
+          now - stall.healthySince > STALL_HEALTHY_RESET_MS
+        ) {
+          stall.recoveryCount = 0;
+          stall.lastRecoveryAt = 0;
+          stall.healthySince = now;
+        }
+        return;
+      }
+
+      if (!stall.hasProgress || currentTime < 0.5) return;
+
+      if (!stall.noProgressSince) stall.noProgressSince = now;
+      if (now - stall.noProgressSince < STALL_NO_PROGRESS_MS) return;
+      if (now - stall.lastRecoveryAt < STALL_RECOVERY_THROTTLE_MS) return;
+
+      stall.lastRecoveryAt = now;
+      stall.noProgressSince = now;
+      stall.recoveryCount += 1;
+      const attempt = stall.recoveryCount;
+
+      console.warn("[WatchAll] Playback stall detected; recovering", {
+        attempt,
+        currentTime,
+        readyState: video.readyState,
+        networkState: video.networkState,
+        engine: snapshot.engine,
+      });
+
+      // HLS can often resume by restarting segment loading without recreating
+      // the whole player. Give that lightweight recovery one chance.
+      if (attempt === 1 && hlsRef.current) {
+        try {
+          hlsRef.current.startLoad();
+        } catch (error) {
+          void error;
+          retry();
+        }
+        return;
+      }
+
+      // Second action: rebuild the current candidate at the captured position.
+      // retry()'s effect cleanup stores video.currentTime and restores it.
+      if (attempt <= 2) {
+        retry();
+        return;
+      }
+
+      // Third action: use the existing candidate/server fallback chain. Pause
+      // the stalled element first so a late recovery cannot play behind an
+      // error surface when no further candidate exists.
+      try {
+        video.pause();
+      } catch {
+        // The element may already be stopped.
+      }
+      failPlayback({
+        code: "STALL_TIMEOUT",
+        title: "Playback interrupted",
+        message: "The stream stopped responding. Trying another source or server.",
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [failPlayback, retry, videoRef]);
 
   const clearResumeNotice = useCallback(() => setResumedFrom(0), []);
 
@@ -627,6 +798,8 @@ export function usePlaybackEngine({
           Number.isFinite(video.duration) && video.duration > 0
             ? video.duration
             : previous.duration,
+        activeQualityHeight:
+          video.videoHeight || previous.activeQualityHeight || 0,
       }));
     };
 
@@ -749,10 +922,27 @@ export function usePlaybackEngine({
 
   useEffect(() => {
     candidateIndexRef.current = 0;
+    manualQualityRef.current = false;
     captionsLoadedRef.current = false;
     externalTracksRef.current = [];
     fatalRef.current = false;
+    stallWatchRef.current = {
+      lastTime: 0,
+      hasProgress: false,
+      noProgressSince: 0,
+      lastRecoveryAt: 0,
+      recoveryCount: 0,
+      healthySince: 0,
+    };
   }, [sourceKey]);
+
+  // A candidate switch is a fresh recovery chain. Same-candidate reloads do
+  // not reset the counter, so a second silent stall moves to the next source.
+  useEffect(() => {
+    stallWatchRef.current.recoveryCount = 0;
+    stallWatchRef.current.noProgressSince = 0;
+    stallWatchRef.current.lastRecoveryAt = 0;
+  }, [candidateToken]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -857,7 +1047,12 @@ export function usePlaybackEngine({
                 height: item.quality,
                 bitrate: Number(item.bitrate) || 0,
               })),
-              quality: activeQuality >= 0 ? activeQuality : -1,
+              // Start in Auto mode; only show a specific resolution selected
+              // after the viewer chose one manually.
+              quality:
+                manualQualityRef.current && activeQuality >= 0
+                  ? activeQuality
+                  : -1,
             }
           : {}),
       });
@@ -1010,29 +1205,26 @@ export function usePlaybackEngine({
             ...rest,
             codec,
           }));
+          // Start from the best compatible rendition instead of the smallest
+          // HEVC level. Weak devices keep a 1080p safety cap; TVs and other
+          // capable devices are no longer capped in Auto mode.
+          const startHeightCap = device.lowPower ? 1080 : 0;
+          const fitsStart = (level) =>
+            !startHeightCap || !level.height || level.height <= startHeightCap;
           const hevcLevels = levels.filter((level) => level.codec === "hevc");
-          if (hevcLevels.length) {
-            if (hevcSupported) {
-              // Start on the smallest HEVC rendition; ABR upgrades from there.
-              try {
-                hls.startLevel = hevcLevels[0].id;
-              } catch (error) {
-                void error;
-              }
-            } else {
-              const firstPlayable = levels.find(
-                (level) => level.codec !== "hevc"
-              );
-              if (firstPlayable) {
-                try {
-                  hls.startLevel = firstPlayable.id;
-                } catch (error) {
-                  void error;
-                }
-              }
+          const startLevels = hevcSupported && hevcLevels.length
+            ? hevcLevels.filter(fitsStart)
+            : hevcSupported
+              ? levels.filter(fitsStart)
+              : levels.filter((level) => level.codec !== "hevc" && fitsStart);
+          if (startLevels.length) {
+            try {
+              hls.startLevel = startLevels[startLevels.length - 1].id;
+            } catch (error) {
+              void error;
             }
           }
-          if (device.lowPower || device.isTV) {
+          if (device.lowPower) {
             const cap = maxQualityIndex(qualities, 1080);
             if (cap >= 0 && cap < qualities.length - 1) hls.autoLevelCapping = cap;
           }
@@ -1089,7 +1281,7 @@ export function usePlaybackEngine({
             retryTimers.add(timer);
             return;
           }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2 && !autoModeRef.current) {
             mediaRetries += 1;
             const delay = 600 * 2 ** (mediaRetries - 1);
             const timer = window.setTimeout(() => {

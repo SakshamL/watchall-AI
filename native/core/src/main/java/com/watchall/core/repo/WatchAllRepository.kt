@@ -20,6 +20,7 @@ import com.watchall.core.prefs.PreferencesStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -29,6 +30,8 @@ class WatchAllRepository(
     private val api: WatchAllApi,
     private val preferences: PreferencesStore,
     private val feedCache: FeedCache,
+    private val availability: com.watchall.core.discovery.AvailabilityLedger,
+    private val analytics: com.watchall.core.discovery.Analytics,
 ) {
     val settings: StateFlow<AppSettings> = preferences.settings
 
@@ -47,47 +50,66 @@ class WatchAllRepository(
         return feed
     }
 
-    private suspend fun fetchHome(): HomeFeed = coroutineScope {
-        val featured = async { safe { tmdb.featured() } }
-        val rowSpecs = homeRowSpecs()
-        val rowItems = rowSpecs.map { spec ->
-            async {
-                safe {
-                    if (spec.groups.isEmpty()) {
-                        tmdb.rowPage(spec.query, 1).first
-                    } else {
-                        groupedRow(spec.groups)
-                    }
-                }.orEmpty()
-            }
+    private suspend fun fetchHome(): HomeFeed {
+        // The discovery composer usually fills every shelf. If a network or
+        // TMDB hiccup leaves it with only the hero (or no rows at all), fall
+        // back to the simpler curated rows so the home screen is never blank.
+        var failure: Exception? = null
+        val discovery = try {
+            com.watchall.core.discovery.composeHome(tmdb, availability, preferences)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            failure = error
+            null
         }
+        if (discovery != null && discovery.rows.size >= 3) return discovery
 
-        val featuredItems = featured.await().orEmpty()
-        val rows = rowSpecs.mapIndexedNotNull { index, spec ->
-            val items = rowItems[index].await()
-                .distinctBy { it.key }
-                .let { if (spec.limit != null) it.take(spec.limit) else it }
-            if (items.isEmpty()) {
-                null
-            } else {
-                HomeRow(
-                    id = spec.id,
-                    title = spec.title,
-                    eyebrow = spec.eyebrow,
-                    items = items,
-                    query = spec.query,
-                    ranked = spec.ranked,
-                )
+        val fallback = try {
+            fallbackHome(discovery?.featured.orEmpty())
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        if (fallback != null && fallback.rows.isNotEmpty()) return fallback
+        failure?.let { throw it }
+        return discovery ?: throw IllegalStateException(
+            "WatchAll could not load the catalogue. Check your connection and TMDB configuration.",
+        )
+    }
+
+    /**
+     * Curated rows used only when the discovery composer cannot fill at least
+     * three shelves. Each row is a single TMDB query, so this path is cheap and
+     * keeps the home screen useful on a poor connection.
+     */
+    private suspend fun fallbackHome(hero: List<MediaSummary>): HomeFeed = coroutineScope {
+        val rows = homeRowSpecs().map { spec ->
+            async {
+                val query = spec.query
+                val items = if (spec.groups.isNotEmpty()) {
+                    groupedRow(spec.groups)
+                } else {
+                    safe { tmdb.rowPage(query, 1).first }.orEmpty()
+                }
+                val cleaned = items
+                    .filter { !it.posterPath.isNullOrBlank() }
+                    .distinctBy { it.key }
+                if (cleaned.size < 6) {
+                    null
+                } else {
+                    HomeRow(
+                        id = spec.id,
+                        title = spec.title,
+                        eyebrow = spec.eyebrow,
+                        items = cleaned.take(spec.limit ?: 18),
+                        query = query,
+                        ranked = spec.ranked,
+                    )
+                }
             }
-        }
-        val hero = featuredItems.ifEmpty { rows.firstOrNull()?.items.orEmpty() }
-            .distinctBy { it.key }
-            .take(6)
-        if (hero.isEmpty() && rows.isEmpty()) {
-            throw IllegalStateException(
-                "WatchAll could not load the catalogue. Check your connection and TMDB configuration.",
-            )
-        }
+        }.awaitAll().filterNotNull()
         HomeFeed(featured = hero, rows = rows)
     }
 
@@ -122,14 +144,53 @@ class WatchAllRepository(
 
     fun clearRecentSearches() = preferences.clearRecentSearches()
 
-    suspend fun details(id: Int, type: MediaType): MediaDetails = tmdb.details(id, type)
+    suspend fun details(id: Int, type: MediaType): MediaDetails =
+        tmdb.details(id, type).also { details ->
+            availability.record(
+                MediaSummary(
+                    id = details.id,
+                    title = details.title,
+                    overview = details.overview,
+                    posterPath = details.posterPath,
+                    backdropPath = details.backdropPath,
+                    rating = details.rating,
+                    year = details.year,
+                    mediaType = type,
+                    originalLanguage = details.originalLanguage,
+                    genreIds = details.genres.map { it.id },
+                    voteCount = details.voteCount,
+                    popularity = 0.0,
+                    originCountry = emptyList(),
+                    collectionId = null,
+                    releaseDate = details.releaseDate,
+                )
+            )
+            analytics.log("detail_open", mapOf("tmdb_id" to id, "media_type" to type.apiValue))
+        }
 
     /**
      * The "More like this" row, loaded separately once the details screen is
-     * already on screen. It costs up to four extra network calls, so it must
-     * never block the first paint.
+     * already on screen.
      */
-    suspend fun related(details: MediaDetails): List<MediaSummary> = tmdb.related(details)
+    suspend fun related(details: MediaDetails): List<MediaSummary> =
+        com.watchall.core.discovery.moreLikeThis(
+            MediaSummary(
+                id = details.id,
+                title = details.title,
+                overview = details.overview,
+                posterPath = details.posterPath,
+                backdropPath = details.backdropPath,
+                rating = details.rating,
+                year = details.year,
+                mediaType = details.mediaType,
+                originalLanguage = details.originalLanguage,
+                genreIds = details.genres.map { it.id },
+                voteCount = details.voteCount,
+                releaseDate = details.releaseDate,
+            ),
+            tmdb,
+            18,
+        )
 
     suspend fun personCredits(personId: Int): List<MediaSummary> {
         if (personId <= 0) return emptyList()
@@ -148,15 +209,25 @@ class WatchAllRepository(
         server: String? = null,
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
-    ): StreamResult = api.extract(
-        mediaId = mediaId,
-        mediaType = mediaType,
-        source = source,
-        language = language,
-        server = server,
-        seasonNumber = seasonNumber,
-        episodeNumber = episodeNumber,
-    )
+        exclude: List<String> = emptyList(),
+    ): StreamResult {
+        val result = api.extract(
+            mediaId = mediaId,
+            mediaType = mediaType,
+            source = source,
+            language = language,
+            server = server,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            exclude = exclude,
+        )
+        // Embed streams play in a WebView/iframe and must not be proxied.
+        // Direct CDN playback is preferred for everything else; the player
+        // retries through the signed backend URL automatically if the CDN
+        // rejects ExoPlayer's direct request.
+        if (result.type.equals("embed", ignoreCase = true)) return result
+        return result
+    }
 
     fun resume(mediaKey: String): ResumeEntry? = preferences.resume(mediaKey)
 
@@ -176,7 +247,10 @@ class WatchAllRepository(
 
     fun isWatchlisted(media: MediaSummary): Boolean = preferences.isWatchlisted(media)
 
-    fun toggleWatchlist(media: MediaSummary): Boolean = preferences.toggleWatchlist(media)
+    fun toggleWatchlist(media: MediaSummary): Boolean {
+        availability.record(media)
+        return preferences.toggleWatchlist(media)
+    }
 
     fun currentSettings(): AppSettings = preferences.currentSettings()
 

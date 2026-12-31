@@ -1,6 +1,8 @@
 package com.watchall.core
 
 import android.content.Context
+import com.watchall.core.discovery.Analytics
+import com.watchall.core.discovery.AvailabilityLedger
 import com.watchall.core.net.TmdbClient
 import com.watchall.core.net.WatchAllApi
 import com.watchall.core.net.configureHttpCache
@@ -16,10 +18,14 @@ class WatchAllGraph(context: Context) {
     val preferences = PreferencesStore(appContext)
     val api = WatchAllApi(preferences)
     val feedCache = FeedCache(appContext)
+    val availability = AvailabilityLedger(appContext)
+    val analytics = Analytics(appContext)
     val repository = WatchAllRepository(
         tmdb = TmdbClient(),
         api = api,
         preferences = preferences,
         feedCache = feedCache,
+        availability = availability,
+        analytics = analytics,
     )
 }

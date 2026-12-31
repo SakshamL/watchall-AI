@@ -3,9 +3,17 @@ import { ChevronRight, X } from "lucide-react";
 import "./SourceSelectModal.css";
 
 const SOURCES = [
-  { id: "viduki", title: "Server List 1", hint: "Recommended" },
-  { id: "vidnest", title: "Server List 2", hint: "Alternative" },
-  { id: "netnaija", title: "Server List 3", hint: "Netnaija · movies & TV" },
+  { id: "auto", title: "Auto (Fastest)", hint: "Automatically chooses an available server" },
+  { id: "viduki", title: "Server 1", hint: "Recommended" },
+  { id: "vidnest", title: "Server 2", hint: "Alternative" },
+  { id: "netnaija", title: "Server 3", hint: "Movies and TV" },
+  { id: "movy", title: "Server 4", hint: "Movies and TV" },
+  { id: "vidrock", title: "Server 5", hint: "Movies and TV" },
+  { id: "vidly", title: "Server 6", hint: "Movies and TV" },
+  { id: "netmirror", title: "Server 7", hint: "Fast direct stream" },
+  { id: "khdhub", title: "Server 8", hint: "High quality" },
+  { id: "vixsrc", title: "Server 9", hint: "Adaptive stream" },
+  { id: "hdhub4u", title: "Server 10", hint: "Large catalogue" },
 ];
 
 export default function SourceSelectModal({ open, onClose, onSelect }) {

@@ -271,6 +271,12 @@ private fun HomeFeedContent(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
+                    text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = WatchColors.TextMuted.copy(alpha = 0.5f),
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
                     text = "Refresh to check for something new",
                     modifier = Modifier
                         .clip(CircleShape)

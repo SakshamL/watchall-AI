@@ -124,7 +124,7 @@ fun TvSettingsScreen(viewModel: SettingsViewModel) {
                     .fillMaxWidth(0.62f)
                     .focusRequester(addressFocus),
                 label = { Text("Server address") },
-                placeholder = { Text("https://watchall-media.vercel.app") },
+                placeholder = { Text("https://watchall-app.vercel.app") },
                 singleLine = true,
                 shape = RoundedCornerShape(11.dp),
                 textStyle = MaterialTheme.typography.bodyMedium,
@@ -237,26 +237,26 @@ fun TvSettingsScreen(viewModel: SettingsViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             SettingsPanel(Modifier.weight(1f)) {
                 Text(
-                    "Server List 1",
+                    "Server 1",
                     style = MaterialTheme.typography.titleSmall,
                     color = TvColors.Text,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Recommended. Movies and TV shows, with multiple players inside.",
+                    "Recommended. Movies and TV shows, with automatic stream selection.",
                     style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
                     color = TvColors.TextMuted,
                 )
             }
             SettingsPanel(Modifier.weight(1f)) {
                 Text(
-                    "Server List 2",
+                    "Server 2",
                     style = MaterialTheme.typography.titleSmall,
                     color = TvColors.Text,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Alternative movie source. TV shows are only available on Server List 1.",
+                    "Alternative source for movies and TV shows.",
                     style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
                     color = TvColors.TextMuted,
                 )

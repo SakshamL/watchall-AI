@@ -16,7 +16,7 @@ fun quoted(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 val tmdbApiKey = configValue("TMDB_API_KEY", "")
-val defaultApiBaseUrl = configValue("DEFAULT_API_BASE_URL", "https://watchall-media.vercel.app")
+val defaultApiBaseUrl = configValue("DEFAULT_API_BASE_URL", "https://watchall-app.vercel.app")
 
 android {
     namespace = "com.watchall.core"

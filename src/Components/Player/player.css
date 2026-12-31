@@ -15,7 +15,7 @@
   --wa-safe-bottom: max(18px, env(safe-area-inset-bottom));
   --wa-safe-left: max(22px, env(safe-area-inset-left));
   --wa-safe-right: max(22px, env(safe-area-inset-right));
-  --wa-cue-size: 1em;
+  --wa-cue-size: 1.55em;
   position: fixed;
   inset: 0;
   z-index: 100;
@@ -90,15 +90,93 @@
 }
 
 .wa-player[data-caption-size="small"] {
-  --wa-cue-size: 0.82em;
+  --wa-cue-size: 1.27em;
+}
+
+.wa-player[data-caption-size="default"] {
+  --wa-cue-size: 1.55em;
 }
 
 .wa-player[data-caption-size="large"] {
-  --wa-cue-size: 1.28em;
+  --wa-cue-size: 1.98em;
 }
 
 .wa-player[data-caption-size="xlarge"] {
-  --wa-cue-size: 1.55em;
+  --wa-cue-size: 2.4em;
+}
+
+/* Custom caption overlay: native cues cannot be smoothly repositioned, so
+   active cues are rendered here and lifted above the controls panel. When the
+   browser puts only the <video> into native fullscreen, the DOM overlay is not
+   in the fullscreen top layer; keep native cues visible in that fallback. */
+.wa-player[data-custom-captions="true"][data-video-fullscreen="false"]
+  .wa-video::-webkit-media-text-track-container {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.wa-player[data-custom-captions="true"][data-video-fullscreen="false"]
+  .wa-video::cue {
+  color: transparent !important;
+  background: transparent !important;
+  text-shadow: none !important;
+}
+
+.wa-player[data-custom-captions="true"][data-video-fullscreen="true"]
+  .wa-video::-webkit-media-text-track-container {
+  opacity: 1 !important;
+  visibility: visible !important;
+  pointer-events: none !important;
+}
+
+.wa-player[data-custom-captions="true"][data-video-fullscreen="true"]
+  .wa-video::cue {
+  color: #fff !important;
+  background: rgba(0, 0, 0, 0.78) !important;
+  text-shadow: 0 2px 5px rgba(0, 0, 0, 0.9) !important;
+}
+
+.wa-captions {
+  position: absolute;
+  left: 50%;
+  bottom: 30px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: min(92%, 1080px);
+  transform: translate3d(-50%, calc(0px - var(--wa-caption-lift, 0px)), 0);
+  transition: transform 320ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  pointer-events: none;
+  font-size: var(--wa-cue-size);
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+/* Controls are hidden with visibility, but some browser/GPU combinations can
+   retain a stale composited layer while the control panel's backdrop-filter is
+   fading. Keep the caption layer explicitly visible and above that layer. */
+.wa-player[data-ui="hidden"] .wa-captions {
+  z-index: 8;
+  opacity: 1;
+  visibility: visible;
+}
+
+.wa-caption-cue {
+  max-width: 100%;
+  padding: 4px 12px 5px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #fff;
+  font-family: "Inria Sans", "Segoe UI", sans-serif;
+  line-height: 1.42;
+  text-align: center;
+  text-shadow: 0 2px 5px rgba(0, 0, 0, 0.9);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  transform: translateZ(0);
 }
 
 .wa-gesture-layer {
@@ -1271,6 +1349,51 @@
   margin-top: 0;
 }
 
+.wa-server-section {
+  gap: 12px;
+}
+
+.wa-server-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wa-server-group-heading {
+  margin: 2px 0 0;
+  padding: 0 12px;
+  color: rgba(120, 214, 255, 0.72);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.wa-server-group-playing {
+  padding: 9px;
+  border: 1px solid rgba(46, 196, 182, 0.28);
+  border-radius: 15px;
+  background:
+    linear-gradient(135deg, rgba(91, 77, 255, 0.16), rgba(46, 196, 182, 0.07)),
+    rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+}
+
+.wa-server-group-playing .wa-server-group-heading {
+  color: var(--wa-focus);
+}
+
+.wa-server-group-playing .wa-option-row.is-active {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 3px 0 0 var(--wa-accent-2);
+}
+
+.wa-server-group-other {
+  padding-top: 12px;
+  border-top: 1px solid var(--wa-line);
+}
+
 .wa-option-row {
   display: flex;
   align-items: center;
@@ -1371,6 +1494,39 @@
   color: rgba(255, 255, 255, 0.55);
   font-size: 0.74rem;
   font-weight: 700;
+}
+
+.wa-caption-size-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--wa-line);
+}
+
+.wa-caption-size-group .wa-server-group-heading {
+  color: var(--wa-focus);
+}
+
+.wa-caption-size-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid rgba(46, 196, 182, 0.28);
+  border-radius: 15px;
+  background:
+    linear-gradient(135deg, rgba(91, 77, 255, 0.16), rgba(46, 196, 182, 0.07)),
+    rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+}
+
+.wa-caption-size-options .wa-chip {
+  width: 100%;
+  min-height: 40px;
+  padding: 7px 8px;
+  text-align: center;
 }
 
 .wa-server-name {
@@ -2029,4 +2185,52 @@
     animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
   }
+}
+/* Mega-menu player settings */
+.wa-mega-sheet { overflow: hidden; }
+.wa-mega-header { gap: 10px; }
+.wa-mega-header h2 { flex: 1; min-width: 0; }
+.wa-menu-back { flex: 0 0 auto; }
+.wa-mega-body { overflow-x: hidden; }
+.wa-menu-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 120px;
+  animation: wa-menu-slide-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.wa-menu-row { min-height: 54px; }
+.wa-menu-title { font-size: 0.92rem; }
+.wa-menu-trailing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  color: var(--wa-muted);
+}
+.wa-menu-value {
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: rgba(226, 232, 240, 0.72);
+}
+.wa-quality-option { display: inline-flex; align-items: baseline; gap: 9px; min-width: 0; }
+.wa-quality-live {
+  color: var(--wa-focus);
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+@keyframes wa-menu-slide-in {
+  from { opacity: 0.25; transform: translateX(22px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@media (max-width: 560px) {
+  .wa-menu-value { max-width: 118px; }
+  .wa-quality-live { display: block; margin-top: 2px; }
 }

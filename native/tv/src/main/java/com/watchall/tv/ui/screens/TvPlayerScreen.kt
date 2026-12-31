@@ -7,11 +7,14 @@ import android.content.ContextWrapper
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -79,6 +82,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -100,8 +104,13 @@ import androidx.media3.ui.PlayerView
 import com.watchall.core.data.Formatters
 import com.watchall.core.data.PlayerRequest
 import com.watchall.core.data.SourceList
+import com.watchall.core.playback.CaptionLayout
+import com.watchall.core.playback.CaptionPreferences
+import com.watchall.core.playback.CaptionSize
 import com.watchall.core.playback.PlaybackSnapshot
 import com.watchall.core.playback.PlaybackController
+import com.watchall.core.playback.applyCaptionBottomPadding
+import com.watchall.core.playback.applyCaptionSize
 import com.watchall.core.vm.PlayerUiState
 import com.watchall.core.vm.PlayerViewModel
 import com.watchall.tv.ui.components.TvActionButton
@@ -133,6 +142,7 @@ private enum class TvPlayerSheet {
 fun TvPlayerScreen(
     viewModel: PlayerViewModel,
     onBack: () -> Unit,
+    onNextEpisode: (PlayerRequest) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -163,6 +173,25 @@ fun TvPlayerScreen(
     var sheetReturnFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var selectedQuality by remember { mutableStateOf<Int?>(null) }
     var interactionTick by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val captionPreferences = remember(context) { CaptionPreferences(context) }
+    var captionSize by remember { mutableStateOf(captionPreferences.load()) }
+    var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+    val captionLiftTarget = if (controlsVisible) {
+        with(density) { controlsPanelHeightPx.toDp() } +
+            (CaptionLayout.CONTROLS_GAP_DP - CaptionLayout.BASE_BOTTOM_DP).dp
+    } else {
+        0.dp
+    }
+    val captionLift by animateDpAsState(
+        targetValue = captionLiftTarget.coerceAtLeast(0.dp),
+        animationSpec = tween(
+            durationMillis = CaptionLayout.ANIMATION_DURATION_MS,
+            easing = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f),
+        ),
+        label = "caption-lift",
+    )
+    val captionLiftPx = with(density) { captionLift.toPx() }
 
     fun openSheet(next: TvPlayerSheet, returnFocus: FocusRequester?) {
         controlsVisible = true
@@ -351,6 +380,15 @@ fun TvPlayerScreen(
                         keepScreenOn = true
                         isFocusable = false
                         isFocusableInTouchMode = false
+                        subtitleView?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                            subtitleView?.applyCaptionBottomPadding()
+                        }
+                    }
+                },
+                update = { view ->
+                    view.subtitleView?.let { captionView ->
+                        captionView.applyCaptionSize(captionSize)
+                        captionView.translationY = -captionLiftPx
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -404,7 +442,9 @@ fun TvPlayerScreen(
                         },
                     )
                     TvPlayerBottom(
-                        modifier = Modifier.align(Alignment.BottomCenter),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .onSizeChanged { controlsPanelHeightPx = it.height },
                         snapshot = snapshot,
                         seekFocus = seekFocus,
                         playFocus = playFocus,
@@ -440,6 +480,21 @@ fun TvPlayerScreen(
                     modifier = Modifier.align(Alignment.Center),
                     size = 42.dp,
                 )
+            }
+
+            if (snapshot.isEnded && state.nextEpisode != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 118.dp),
+                ) {
+                    TvActionButton(
+                        label = "Next episode",
+                        onClick = {
+                            viewModel.nextEpisodeRequest()?.let(onNextEpisode)
+                        },
+                    )
+                }
             }
         }
 
@@ -507,6 +562,11 @@ fun TvPlayerScreen(
                     onSelectText = {
                         controller.setTextTrack(it)
                         sheet = null
+                    },
+                    captionSize = captionSize,
+                    onSelectCaptionSize = { size ->
+                        captionSize = size
+                        captionPreferences.save(size)
                     },
                     onSelectSpeed = {
                         controller.setSpeed(it)
@@ -607,7 +667,7 @@ private fun TvPlayerTopBar(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = state.sourceList.displayName,
+                    text = state.activeSourceName ?: state.sourceList.displayName,
                     style = MaterialTheme.typography.labelLarge,
                     color = if (sourceFocused) PlayerColors.Accent else Color.White,
                 )
@@ -813,13 +873,6 @@ private fun TvPlayerBottom(
                 label = "Quality",
                 onClick = onOpenQuality,
                 focusRequester = qualityFocus,
-                upFocusRequester = seekFocus,
-            )
-            TvPlayerAction(
-                icon = Icons.Outlined.Speed,
-                label = "${snapshot.speed}×",
-                onClick = onOpenSpeed,
-                focusRequester = speedFocus,
                 upFocusRequester = seekFocus,
             )
         }
@@ -1035,9 +1088,9 @@ private fun TvPlayerLoading(
             Spacer(Modifier.height(22.dp))
             Text(
                 text = if (state.sourceList == SourceList.SERVER_TWO) {
-                    "Server List 2 can take up to 30 seconds to find a stream."
+                    "Server 2 can take up to 30 seconds to find a stream."
                 } else if (state.sourceList == SourceList.SERVER_THREE) {
-                    "Server List 3 matches this exact title on Netnaija."
+                    "Server 3 matches this exact title."
                 } else {
                     "Selecting the best available player."
                 },
@@ -1167,12 +1220,15 @@ private fun TvPlayerSheetContent(
     onSelectQuality: (Int?) -> Unit,
     onSelectAudio: (String) -> Unit,
     onSelectText: (String?) -> Unit,
+    captionSize: CaptionSize,
+    onSelectCaptionSize: (CaptionSize) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectList: (SourceList) -> Unit,
     onSelectServer: (String) -> Unit,
     onRetryServers: () -> Unit,
 ) {
     var firstFocus = true
+    var activeMenu by remember(sheet) { mutableStateOf<TvPlayerSheet?>(sheet) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1180,14 +1236,23 @@ private fun TvPlayerSheetContent(
             .padding(horizontal = 28.dp, vertical = 24.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (activeMenu != null) {
+                TvIconButton(
+                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back to options",
+                    onClick = { activeMenu = null },
+                )
+                Spacer(Modifier.width(10.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = when (sheet) {
-                        TvPlayerSheet.SOURCE -> "Playback source"
-                        TvPlayerSheet.QUALITY -> "Video quality"
-                        TvPlayerSheet.AUDIO -> "Audio track"
+                    text = when (activeMenu) {
+                        TvPlayerSheet.SOURCE -> "Servers"
+                        TvPlayerSheet.QUALITY -> "Quality"
+                        TvPlayerSheet.AUDIO -> "Audio"
                         TvPlayerSheet.SUBTITLES -> "Subtitles"
                         TvPlayerSheet.SPEED -> "Playback speed"
+                        null -> "Options"
                     },
                     style = MaterialTheme.typography.headlineSmall.copy(
                         fontSize = 22.sp,
@@ -1195,16 +1260,6 @@ private fun TvPlayerSheetContent(
                         fontWeight = FontWeight.Bold,
                     ),
                     color = TvColors.Text,
-                )
-                Spacer(Modifier.height(5.dp))
-                Text(
-                    text = if (sheet == TvPlayerSheet.SOURCE) {
-                        "Switch lists without losing your place."
-                    } else {
-                        "Changes apply immediately."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TvColors.TextMuted,
                 )
             }
             Spacer(Modifier.width(16.dp))
@@ -1216,65 +1271,61 @@ private fun TvPlayerSheetContent(
         }
         Spacer(Modifier.height(16.dp))
 
-        when (sheet) {
+        when (activeMenu) {
+            null -> TvMainMenu(
+                state = state,
+                snapshot = snapshot,
+                selectedQuality = selectedQuality,
+                onOpen = { activeMenu = it },
+            )
+
             TvPlayerSheet.SOURCE -> {
-                state.availableSources.forEach { source ->
-                    val focus = if (firstFocus) focusRequester else null
-                    firstFocus = false
+                val activeParent = state.activeSource
+                    ?: state.sourceList.takeIf { it != SourceList.AUTO }
+                val parentSources = state.availableSources.filter { it != SourceList.AUTO }
+                val playingSource = parentSources.firstOrNull { it == activeParent }
+
+                TvSheetOption(
+                    title = SourceList.AUTO.displayName,
+                    subtitle = SourceList.AUTO.hint,
+                    selected = state.sourceList == SourceList.AUTO,
+                    onClick = { onSelectList(SourceList.AUTO) },
+                    focusRequester = if (firstFocus) focusRequester else null,
+                )
+                firstFocus = false
+
+                if (playingSource != null) {
+                    Spacer(Modifier.height(14.dp))
+                    TvServerGroupHeader("Playing")
                     TvSheetOption(
-                        title = source.displayName,
-                        subtitle = when (source) {
-                            SourceList.SERVER_ONE -> "Recommended · movies and TV shows"
-                            SourceList.SERVER_TWO -> "Alternative · movies only · slower"
-                            SourceList.SERVER_THREE -> "Netnaija · movies and TV shows"
-                        },
-                        selected = state.sourceList == source,
-                        onClick = { onSelectList(source) },
-                        focusRequester = focus,
+                        title = playingSource.displayName,
+                        subtitle = playingSource.hint,
+                        selected = true,
+                        onClick = {},
+                        focusRequester = null,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.14f)),
                     )
                 }
-                if (state.availableSources.contains(SourceList.SERVER_ONE)) {
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        text = "PLAYERS ON SERVER LIST 1",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TvColors.TextMuted,
-                        letterSpacing = 1.4.sp,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    if (state.serversLoading) {
-                        Text(
-                            text = "Checking available players…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TvColors.TextMuted,
-                            modifier = Modifier.padding(vertical = 12.dp),
+
+                Spacer(Modifier.height(12.dp))
+                TvServerGroupHeader("Other Servers")
+                parentSources
+                    .filter { it != activeParent }
+                    .forEach { source ->
+                        TvSheetOption(
+                            title = source.displayName,
+                            subtitle = source.hint,
+                            selected = false,
+                            onClick = { onSelectList(source) },
+                            focusRequester = null,
                         )
-                    } else if (state.servers.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Player list unavailable.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TvColors.TextMuted,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            TvActionButton(label = "Retry", onClick = onRetryServers)
-                        }
-                    } else {
-                        state.servers
-                            .filterNot { it.name.equals("vidnest", ignoreCase = true) }
-                            .forEach { server ->
-                                val focus = if (firstFocus) focusRequester else null
-                                firstFocus = false
-                                TvSheetOption(
-                                    title = server.displayName,
-                                    subtitle = listOf(server.language, "Server List 1").filter { it.isNotBlank() }.joinToString(" · "),
-                                    selected = state.activeServer == server.name,
-                                    onClick = { onSelectServer(server.name) },
-                                    focusRequester = focus,
-                                )
-                            }
                     }
-                }
             }
 
             TvPlayerSheet.QUALITY -> {
@@ -1282,7 +1333,11 @@ private fun TvPlayerSheetContent(
                 firstFocus = false
                 TvSheetOption(
                     title = "Auto",
-                    subtitle = "Best available quality",
+                    subtitle = if (selectedQuality == null && (snapshot.activeVideoHeight ?: 0) > 0) {
+                        "Playing ${snapshot.activeVideoHeight}p"
+                    } else {
+                        "Best available quality"
+                    },
                     selected = selectedQuality == null,
                     onClick = { onSelectQuality(null) },
                     focusRequester = focus,
@@ -1328,12 +1383,32 @@ private fun TvPlayerSheetContent(
             }
 
             TvPlayerSheet.SUBTITLES -> {
+                val initialSizeFocus = if (firstFocus) captionSize else null
+                firstFocus = false
+                TvServerGroupHeader("Caption Size")
+                CaptionSize.values().forEach { size ->
+                    TvSheetOption(
+                        title = size.label,
+                        subtitle = "",
+                        selected = captionSize == size,
+                        onClick = { onSelectCaptionSize(size) },
+                        focusRequester = if (size == initialSizeFocus) focusRequester else null,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color.White.copy(alpha = 0.14f)),
+                )
+                Spacer(Modifier.height(12.dp))
                 TvSheetOption(
                     title = "Off",
                     subtitle = "Hide subtitles",
                     selected = snapshot.activeTextId == null,
                     onClick = { onSelectText(null) },
-                    focusRequester = focusRequester,
+                    focusRequester = null,
                 )
                 if (snapshot.textOptions.isEmpty()) {
                     Text(
@@ -1354,19 +1429,76 @@ private fun TvPlayerSheetContent(
                 }
             }
 
-            TvPlayerSheet.SPEED -> {
-                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEachIndexed { index, speed ->
-                    TvSheetOption(
-                        title = if (speed == 1f) "Normal (1×)" else "${speed}×",
-                        subtitle = if (speed == 1f) "Default playback speed" else "Playback speed",
-                        selected = kotlin.math.abs(snapshot.speed - speed) < 0.01f,
-                        onClick = { onSelectSpeed(speed) },
-                        focusRequester = if (index == 0) focusRequester else null,
-                    )
-                }
-            }
+            TvPlayerSheet.SPEED -> Unit
         }
     }
+}
+
+@Composable
+private fun TvMainMenu(
+    state: PlayerUiState,
+    snapshot: PlaybackSnapshot,
+    selectedQuality: Int?,
+    onOpen: (TvPlayerSheet) -> Unit,
+) {
+    val activeHeight = snapshot.activeVideoHeight
+    val qualityValue = when {
+        selectedQuality != null -> "${selectedQuality}p"
+        activeHeight != null && activeHeight > 0 -> "Auto · ${activeHeight}p"
+        else -> "Auto"
+    }
+    val audioTrack = snapshot.audioOptions.firstOrNull { it.id == snapshot.activeAudioId }
+    val subtitleTrack = snapshot.textOptions.firstOrNull { it.id == snapshot.activeTextId }
+    val server = state.activeSource ?: state.sourceList.takeIf { it != SourceList.AUTO }
+
+    TvMainMenuRow("Quality", qualityValue) { onOpen(TvPlayerSheet.QUALITY) }
+    TvMainMenuRow("Audio", audioTrack?.label ?: "Default") { onOpen(TvPlayerSheet.AUDIO) }
+    TvMainMenuRow("Subtitles", subtitleTrack?.label ?: "Off") { onOpen(TvPlayerSheet.SUBTITLES) }
+    TvMainMenuRow("Servers", server?.displayName ?: "Auto") { onOpen(TvPlayerSheet.SOURCE) }
+}
+
+@Composable
+private fun TvMainMenuRow(title: String, value: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .background(Color.White.copy(alpha = 0.055f))
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            color = TvColors.Text,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 17.sp,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            value,
+            color = TvColors.TextMuted,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.width(210.dp),
+            textAlign = TextAlign.End,
+        )
+        Spacer(Modifier.width(10.dp))
+        Text("›", color = TvColors.TextMuted, fontSize = 24.sp)
+    }
+}
+
+@Composable
+private fun TvServerGroupHeader(text: String) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        color = TvColors.Cyan,
+        letterSpacing = 1.3.sp,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+    )
 }
 
 @Composable

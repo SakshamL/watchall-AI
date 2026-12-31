@@ -2,6 +2,7 @@ import React from "react";
 import { Link } from "react-router-dom";
 import { FaPlay, FaStar } from "react-icons/fa";
 import {
+  compactCount,
   languageLabel,
   linkFor,
   ratingLabel,
@@ -20,24 +21,29 @@ function HomePosterCard({
   progress = null,
   resumeAt = "",
   to = "",
+  onOpen = null,
 }) {
   const title = titleOf(item);
-  const year = String(item?.release_date || item?.first_air_date || "").slice(
+  const year = String(item?.release_date || item?.first_air_date || item?.date || "").slice(
     0,
     4,
   );
-  const rating = ratingLabel(item?.vote_average);
-  const language = languageLabel(item?.original_language);
+  const rating = ratingLabel(item?.vote_average ?? item?.rating);
+  const votes = compactCount(item?.vote_count ?? item?.voteCount);
+  const language = languageLabel(item?.original_language || item?.language);
   const poster = item?.poster_path
     ? POSTER_PATH + item.poster_path
-    : "/no-poster.jpg";
+    : item?.posterPath
+      ? "https://image.tmdb.org/t/p/w342" + item.posterPath
+      : "/no-poster.jpg";
+  const chip = badge || item?.__badge || "";
   const percent = Number.isFinite(progress)
     ? Math.max(2, Math.min(100, Math.round(progress * 100)))
     : null;
   const prefetchRef = useStreamPrefetch(
     item?.id,
     mediaType,
-    item?.original_language
+    item?.original_language || item?.language
   );
 
   const meta = [year, language, mediaType === "tv" ? "Series" : ""].filter(
@@ -48,6 +54,7 @@ function HomePosterCard({
     <Link
       to={to || linkFor(item, mediaType)}
       ref={prefetchRef}
+      onClick={() => onOpen?.(item)}
       title={title}
       aria-label={rank ? `#${rank}: ${title}` : title}
       className="group/card flex w-full items-end rounded-[14px] focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/80 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
@@ -86,9 +93,9 @@ function HomePosterCard({
             </span>
           ) : null}
 
-          {badge ? (
+          {chip ? (
             <span className="absolute left-2 top-2 rounded-md bg-black/65 px-2 py-0.5 text-[9px] font-bold uppercase tracking-[0.16em] text-cyan-200 ring-1 ring-cyan-300/25 backdrop-blur">
-              {badge}
+              {chip}
             </span>
           ) : null}
 
@@ -96,6 +103,9 @@ function HomePosterCard({
             <span className="absolute right-2 top-2 flex items-center gap-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-white/10 backdrop-blur">
               <FaStar size={8} />
               {rating}
+              {votes ? (
+                <span className="font-semibold text-amber-200/60">· {votes}</span>
+              ) : null}
             </span>
           ) : null}
 

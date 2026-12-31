@@ -58,13 +58,152 @@ export const resumeKey = (mediaId) => `watchall:resume:${mediaId}`;
 export const prefsKey = "watchall:player:prefs";
 export const captionsKey = "watchall:player:captions";
 export const captionSizeKey = "watchall:player:caption-size";
+export const CAPTION_SIZES = [
+  { id: "small", label: "Small" },
+  { id: "default", label: "Default" },
+  { id: "large", label: "Large" },
+  { id: "xlarge", label: "Extra Large" },
+];
 
-export const alternateServerId = "Vidnest";
+// Canonical parent servers shown in the player options menu. Only generic
+// labels and aliases are exposed to the UI and URL; real provider names stay
+// inside the server-side extraction layer.
+export const PLAYER_SERVERS = [
+  { name: "viduki", alias: "server1", label: "Server 1", mp4: false },
+  { name: "vidnest", alias: "server2", label: "Server 2", mp4: false },
+  { name: "netnaija", alias: "server3", label: "Server 3", mp4: true },
+  { name: "movy", alias: "server4", label: "Server 4", mp4: false },
+  { name: "vidrock", alias: "server5", label: "Server 5", mp4: false },
+  { name: "vidly", alias: "server6", label: "Server 6", mp4: false },
+  { name: "netmirror", alias: "server7", label: "Server 7", mp4: true },
+  { name: "khdhub", alias: "server8", label: "Server 8", mp4: false },
+  { name: "vixsrc", alias: "server9", label: "Server 9", mp4: false },
+  { name: "hdhub4u", alias: "server10", label: "Server 10", mp4: false },
+];
 
-export function serverDisplayName(name) {
-  if (name === alternateServerId) return "Server List 2";
-  if (name === "Netnaija") return "Server List 3";
-  return name;
+const SERVER_BY_ID = new Map(
+  PLAYER_SERVERS.map((server) => [server.name, server])
+);
+
+// Canonical Auto fallback order. Vidly and VidRock are preferred first; the
+// Viduki/Vidnest parent lists come next, followed by the remaining providers.
+export const AUTO_SERVER_ORDER = [
+  "vidly",
+  "vidrock",
+  "viduki",
+  "vidnest",
+  "netnaija",
+  "movy",
+  "netmirror",
+  "khdhub",
+  "hdhub4u",
+  "vixsrc",
+];
+
+// New generic aliases plus every legacy URL value, numeric code and old display
+// name. This keeps old shared links working while new URLs stay generic.
+const SOURCE_VALUE_LOOKUP = {
+  auto: "auto",
+  fastest: "auto",
+  "0": "auto",
+  viduki: "viduki",
+  "1": "viduki",
+  server1: "viduki",
+  serverlist1: "viduki",
+  vidnest: "vidnest",
+  "2": "vidnest",
+  server2: "vidnest",
+  serverlist2: "vidnest",
+  netnaija: "netnaija",
+  vidsrc: "netnaija",
+  consumet: "netnaija",
+  flixhq: "netnaija",
+  "3": "netnaija",
+  "4": "netnaija",
+  server3: "netnaija",
+  serverlist3: "netnaija",
+  movy: "movy",
+  "9": "movy",
+  server4: "movy",
+  vidrock: "vidrock",
+  "10": "vidrock",
+  server5: "vidrock",
+  vidly: "vidly",
+  "11": "vidly",
+  server6: "vidly",
+  netmirror: "netmirror",
+  "5": "netmirror",
+  server7: "netmirror",
+  khdhub: "khdhub",
+  "4khdhub": "khdhub",
+  "6": "khdhub",
+  server8: "khdhub",
+  vixsrc: "vixsrc",
+  "7": "vixsrc",
+  server9: "vixsrc",
+  hdhub4u: "hdhub4u",
+  "8": "hdhub4u",
+  server10: "hdhub4u",
+};
+
+const normalizeSourceValue = (value) =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
+
+export function lookupSourceId(value) {
+  if (value === null || value === undefined) return "";
+  const token = normalizeSourceValue(value);
+  if (!token) return "";
+  return SOURCE_VALUE_LOOKUP[token] || "";
+}
+
+// Unknown values fall back to Auto, matching the player's existing behaviour
+// for missing or stale `?source=` parameters.
+export function sourceIdFromValue(value) {
+  return lookupSourceId(value) || "auto";
+}
+
+export function sourceAliasFor(value) {
+  const id = lookupSourceId(value) || "auto";
+  if (id === "auto") return "auto";
+  return SERVER_BY_ID.get(id)?.alias || "auto";
+}
+
+export function serverDisplayName(value) {
+  const id = lookupSourceId(value);
+  if (id === "auto") return "Auto";
+  if (id && SERVER_BY_ID.has(id)) return SERVER_BY_ID.get(id).label;
+  if (value === null || value === undefined || String(value).trim() === "") return "";
+  return "Server";
+}
+
+const SERVER_TEXT_REPLACEMENTS = [
+  [/\bServer\s*List\s*3\s*\(\s*Netnaija\s*\)/gi, "Server 3"],
+  [/\bServer\s*List\s*1\b/gi, "Server 1"],
+  [/\bServer\s*List\s*2\b/gi, "Server 2"],
+  [/\bServer\s*List\s*3\b/gi, "Server 3"],
+  [/\bVidnest\b/gi, "Server 2"],
+  [/\bNetnaija\b/gi, "Server 3"],
+  [/\bMovy\b/gi, "Server 4"],
+  [/\bVidRock\b/gi, "Server 5"],
+  [/\bVidly\b/gi, "Server 6"],
+  [/\bNetMirror\b/gi, "Server 7"],
+  [/\b(?:4K)?HDHub\b|\bKHDHub\b/gi, "Server 8"],
+  [/\bVixSrc\b/gi, "Server 9"],
+  [/\bHDHub4u\b/gi, "Server 10"],
+  [/\bViduki\b/gi, "Server 1"],
+];
+
+// Replaces provider names in backend/error text before it reaches the screen.
+export function sanitizeServerText(value) {
+  let text = typeof value === "string" ? value : "";
+  if (!text) return "";
+  SERVER_TEXT_REPLACEMENTS.forEach(([pattern, replacement]) => {
+    text = text.replace(pattern, replacement);
+  });
+  return text;
 }
 
 export function getDeviceProfile() {
@@ -118,9 +257,9 @@ export function proxyUrl(url, type = "", referer = "") {
 }
 
 export function streamUrlFor(type, url, { forceProxy = false, referer = "" } = {}) {
-  // Progressive MP4 always goes through the proxy: it guarantees Range
-  // requests, correct cross-origin headers and a consistent seek experience.
-  if (forceProxy || type === "mp4" || (import.meta.env.DEV && type !== "mp4")) {
+  // Only proxy when the source explicitly requires it (CDN without CORS or
+  // HEVC). Otherwise play the media directly from the CDN for speed.
+  if (forceProxy) {
     return proxyUrl(url, type, referer);
   }
   return url;
@@ -177,7 +316,8 @@ export function buildStreamCandidates(data) {
   if (!data) return [];
   const list = [];
   const push = (url, type, extra = {}) => {
-    if (!url) return;
+    if (!url || Array.isArray(url)) return;
+    if (typeof url !== "string") return;
     if (list.some((item) => item.url === url)) return;
     list.push({
       url,
@@ -195,8 +335,10 @@ export function buildStreamCandidates(data) {
       push(item.url, item.type, item);
     }
   });
-  push(data.dash, "dash");
-  push(data.hls, "hls");
+  if (data.dash && !Array.isArray(data.dash)) push(data.dash, "dash");
+  else if (Array.isArray(data.dash)) data.dash.forEach((item) => (typeof item === "string" ? push(item, "dash") : item?.url && push(item.url, "dash", item)));
+  if (data.hls && !Array.isArray(data.hls)) push(data.hls, "hls");
+  else if (Array.isArray(data.hls)) data.hls.forEach((item) => (typeof item === "string" ? push(item, "hls") : item?.url && push(item.url, "hls", item)));
   (Array.isArray(data.streams) ? data.streams : []).forEach((item) => {
     if (typeof item === "string") push(item, "mp4");
     else if (item && item.url) push(item.url, item.type || "mp4", item);
@@ -326,21 +468,24 @@ export function audioTrackMatchesLanguage(track, language) {
 }
 
 export function hlsConfigFor(profile) {
-  const constrained = profile.lowPower || profile.isTV;
+  const constrained = profile.lowPower;
   return {
     enableWorker: !profile.lowPower,
-    lowLatencyMode: true,
+    // VOD: low latency only hurts buffering; keep it off for smooth playback.
+    lowLatencyMode: false,
     startFragPrefetch: true,
     backBufferLength: constrained ? 30 : 60,
-    maxBufferLength: constrained ? 24 : 45,
-    maxMaxBufferLength: constrained ? 45 : 90,
-    maxBufferSize: (constrained ? 30 : 80) * 1000 * 1000,
-    capLevelToPlayerSize: !profile.isTV,
+    maxBufferLength: constrained ? 30 : 60,
+    maxMaxBufferLength: constrained ? 60 : 120,
+    maxBufferSize: (constrained ? 40 : 120) * 1000 * 1000,
+    // Do not cap HLS levels to the rendered element size: that held desktop,
+    // mobile and TV playbacks below the quality the stream actually offers.
+    capLevelToPlayerSize: false,
     testBandwidth: true,
-    // Start on the lowest track and let ABR upgrade once real throughput is
-    // measured. This avoids a long stall when a fast connection is assumed.
-    startLevel: 0,
-    abrEwmaDefaultEstimate: constrained ? 700_000 : 1_000_000,
+    // Start from a realistic high-bandwidth estimate instead of forcing the
+    // lowest level. ABR will step down quickly if the connection is slower.
+    startLevel: -1,
+    abrEwmaDefaultEstimate: constrained ? 2_500_000 : 6_000_000,
   };
 }
 

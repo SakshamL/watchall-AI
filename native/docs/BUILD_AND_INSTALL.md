@@ -18,15 +18,15 @@ Create or edit `native/local.properties`:
 ```properties
 sdk.dir=C\:\\Users\\<you>\\AppData\\Local\\Android\\Sdk
 TMDB_API_KEY=<your TMDB v3 API key>
-DEFAULT_API_BASE_URL=https://watchall-media.vercel.app
+DEFAULT_API_BASE_URL=https://watchall-app.vercel.app
 ```
 
 Notes:
 
 - `local.properties` is gitignored. Do not commit it.
 - `DEFAULT_API_BASE_URL` is compiled into the shared core. The fallback used by the code when the
-  property is absent is `https://watchall-media.vercel.app`.
-- The checked-in project defaults to the WatchAll server at `https://watchall-media.vercel.app`.
+  property is absent is `https://watchall-app.vercel.app`.
+- The checked-in project defaults to the WatchAll server at `https://watchall-app.vercel.app`.
 - The backend address can also be changed at runtime in the app's Settings screen.
 
 ## 3. Start the backend

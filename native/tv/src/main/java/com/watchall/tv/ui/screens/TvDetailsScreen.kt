@@ -165,7 +165,6 @@ private fun TvDetailsContent(
     val selectedEpisode = state.currentEpisode
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    var pendingPlay by remember { mutableStateOf<PlayerRequest?>(null) }
 
     val watchLabel = when {
         details.mediaType == MediaType.TV && selectedEpisode != null -> "Play ${selectedEpisode.code}"
@@ -186,7 +185,7 @@ private fun TvDetailsContent(
                     watchLabel = watchLabel,
                     selectedEpisodeCode = selectedEpisode?.code,
                     onWatch = {
-                        pendingPlay = if (details.mediaType == MediaType.TV && selectedEpisode != null) {
+                        val request = if (details.mediaType == MediaType.TV && selectedEpisode != null) {
                             details.toPlayerRequest(
                                 seasonNumber = selectedEpisode.seasonNumber,
                                 episodeNumber = selectedEpisode.episodeNumber,
@@ -195,6 +194,7 @@ private fun TvDetailsContent(
                         } else {
                             details.toPlayerRequest()
                         }
+                        onPlay(request)
                     },
                     onToggleWatchlist = onToggleWatchlist,
                     playFocus = playFocus,
@@ -331,23 +331,6 @@ private fun TvDetailsContent(
             }
         }
 
-        pendingPlay?.let { request ->
-            TvSourcePickerDialog(
-                mediaType = request.mediaType,
-                initialSource = request.initialSource,
-                onSelect = { source ->
-                    pendingPlay = null
-                    onPlay(request.copy(initialSource = source))
-                },
-                onDismiss = {
-                    pendingPlay = null
-                    scope.launch {
-                        delay(140)
-                        runCatching { playFocus.requestFocus() }
-                    }
-                },
-            )
-        }
     }
 }
 

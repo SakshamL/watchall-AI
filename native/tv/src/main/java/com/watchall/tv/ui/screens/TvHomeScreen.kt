@@ -82,7 +82,6 @@ fun TvHomeScreen(
     // the destination for Down from the top navigation bar.
     val heroPlayFocus = contentFocus ?: fallbackFocus
     val scope = rememberCoroutineScope()
-    var pendingPlay by remember { mutableStateOf<PlayerRequest?>(null) }
 
     when {
         state.loading && state.feed == null -> Box(
@@ -134,7 +133,7 @@ fun TvHomeScreen(
                                 if (hero.mediaType == MediaType.TV) {
                                     onOpenDetails(hero)
                                 } else {
-                                    pendingPlay = hero.toPlayerRequest()
+                                    onPlay(hero.toPlayerRequest())
                                 }
                             },
                             playFocus = heroPlayFocus,
@@ -200,28 +199,17 @@ fun TvHomeScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = TvColors.TextMuted.copy(alpha = 0.52f),
                     )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TvColors.TextMuted.copy(alpha = 0.4f),
+                    )
                 }
             }
         }
     }
 
-    pendingPlay?.let { request ->
-        TvSourcePickerDialog(
-            mediaType = request.mediaType,
-            initialSource = request.initialSource,
-            onSelect = { source ->
-                pendingPlay = null
-                onPlay(request.copy(initialSource = source))
-            },
-            onDismiss = {
-                pendingPlay = null
-                scope.launch {
-                    delay(140)
-                    runCatching { heroPlayFocus.requestFocus() }
-                }
-            },
-        )
-    }
 }
 
 @Composable

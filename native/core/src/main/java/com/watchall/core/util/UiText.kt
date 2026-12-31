@@ -10,22 +10,41 @@ import java.net.UnknownHostException
 
 object UiText {
     fun sourceName(name: String?): String {
-        if (name.isNullOrBlank()) return "Auto"
-        return when (name.lowercase()) {
-            "vidnest" -> SourceList.SERVER_TWO.displayName
-            "netnaija", "server3", "vidsrc", "consumet", "flixhq" ->
+        if (name.isNullOrBlank()) return SourceList.AUTO.displayName
+        return when (name.trim().lowercase()) {
+            "auto", "fastest", "0" -> SourceList.AUTO.displayName
+            "viduki", "1", "server1", "server list 1" -> SourceList.SERVER_ONE.displayName
+            "vidnest", "2", "server2", "server list 2" -> SourceList.SERVER_TWO.displayName
+            "netnaija", "server3", "vidsrc", "consumet", "flixhq", "3", "4", "server list 3" ->
                 SourceList.SERVER_THREE.displayName
-            "viduki" -> SourceList.SERVER_ONE.displayName
+            "movy", "9", "server4" -> SourceList.MOVY.displayName
+            "vidrock", "10", "server5" -> SourceList.VIDROCK.displayName
+            "vidly", "11", "server6" -> SourceList.VIDLY.displayName
+            "netmirror", "5", "server7" -> SourceList.NETMIRROR.displayName
+            "khdhub", "4khdhub", "6", "server8" -> SourceList.KHDHUB.displayName
+            "vixsrc", "7", "server9" -> SourceList.VIXSRC.displayName
+            "hdhub4u", "8", "server10" -> SourceList.HDHUB4U.displayName
             else -> name
         }
     }
 
     fun sanitize(message: String): String =
         message
+            .replace("Server List 1", SourceList.SERVER_ONE.displayName, ignoreCase = true)
+            .replace("Server List 2", SourceList.SERVER_TWO.displayName, ignoreCase = true)
+            .replace("Server List 3", SourceList.SERVER_THREE.displayName, ignoreCase = true)
             .replace("Vidnest", SourceList.SERVER_TWO.displayName, ignoreCase = true)
             .replace("Viduki", SourceList.SERVER_ONE.displayName, ignoreCase = true)
             .replace("Netnaija", SourceList.SERVER_THREE.displayName, ignoreCase = true)
             .replace("VidSrc", SourceList.SERVER_THREE.displayName, ignoreCase = true)
+            .replace("NetMirror", SourceList.NETMIRROR.displayName, ignoreCase = true)
+            .replace("4KHDHub", SourceList.KHDHUB.displayName, ignoreCase = true)
+            .replace("VixSrc", SourceList.VIXSRC.displayName, ignoreCase = true)
+            .replace("HDHub4u", SourceList.HDHUB4U.displayName, ignoreCase = true)
+            .replace("Movy", SourceList.MOVY.displayName, ignoreCase = true)
+            .replace("VidRock", SourceList.VIDROCK.displayName, ignoreCase = true)
+            .replace("Vidly", SourceList.VIDLY.displayName, ignoreCase = true)
+            .replace(Regex("\\b(?:Leon|Jill|Ada|Claire|Sherry|Ethan|Chris|Wesker|Grace|Ashley)\\b"), SourceList.SERVER_ONE.displayName)
 
     fun friendlyError(error: Throwable): String {
         val message = when (error) {

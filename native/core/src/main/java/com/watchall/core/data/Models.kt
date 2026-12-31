@@ -18,15 +18,56 @@ enum class SourceList(
     val displayName: String,
     val hint: String,
     val supportsTv: Boolean,
+    val alias: String,
+    val serverNumber: Int? = null,
 ) {
-    SERVER_ONE("viduki", "Server List 1", "Recommended", true),
-    SERVER_TWO("vidnest", "Server List 2", "Alternative", false),
-    SERVER_THREE("netnaija", "Server List 3", "Netnaija · movies & TV", true);
+    AUTO("auto", "Auto (Fastest)", "Chooses an available server automatically", true, "auto"),
+    SERVER_ONE("viduki", "Server 1", "Recommended", true, "server1", 1),
+    SERVER_TWO("vidnest", "Server 2", "Alternative", true, "server2", 2),
+    SERVER_THREE("netnaija", "Server 3", "Movies and TV", true, "server3", 3),
+    MOVY("movy", "Server 4", "Movies and TV", true, "server4", 4),
+    VIDROCK("vidrock", "Server 5", "Movies and TV", true, "server5", 5),
+    VIDLY("vidly", "Server 6", "Movies and TV", true, "server6", 6),
+    NETMIRROR("netmirror", "Server 7", "Fast direct stream", true, "server7", 7),
+    KHDHUB("khdhub", "Server 8", "High quality", true, "server8", 8),
+    VIXSRC("vixsrc", "Server 9", "Adaptive stream", true, "server9", 9),
+    HDHUB4U("hdhub4u", "Server 10", "Large catalogue", true, "server10", 10);
 
     companion object {
+        /** Generic player-menu order, matching the web player's Server 1..10. */
+        val pickerOrder: List<SourceList> = listOf(
+            AUTO,
+            SERVER_ONE,
+            SERVER_TWO,
+            SERVER_THREE,
+            MOVY,
+            VIDROCK,
+            VIDLY,
+            NETMIRROR,
+            KHDHUB,
+            VIXSRC,
+            HDHUB4U,
+        )
+
+        /** Canonical Auto/fallback order, matching the web player. */
+        val autoOrder: List<SourceList> = listOf(
+            VIDLY,
+            VIDROCK,
+            SERVER_ONE,
+            SERVER_TWO,
+            SERVER_THREE,
+            MOVY,
+            NETMIRROR,
+            KHDHUB,
+            HDHUB4U,
+            VIXSRC,
+        )
+
         fun fromApi(value: String?): SourceList =
-            when (value?.lowercase()) {
-                SERVER_TWO.apiId -> SERVER_TWO
+            when (value?.trim()?.lowercase()) {
+                AUTO.apiId, "fastest", "0" -> AUTO
+                SERVER_ONE.apiId, "1", SERVER_ONE.alias -> SERVER_ONE
+                SERVER_TWO.apiId, "2", SERVER_TWO.alias -> SERVER_TWO
                 SERVER_THREE.apiId,
                 "server3",
                 "3",
@@ -34,12 +75,20 @@ enum class SourceList(
                 "vidsrc",
                 "consumet",
                 "flixhq",
+                SERVER_THREE.alias,
                 -> SERVER_THREE
-                else -> SERVER_ONE
+                MOVY.apiId, "9", MOVY.alias -> MOVY
+                VIDROCK.apiId, "10", VIDROCK.alias -> VIDROCK
+                VIDLY.apiId, "11", VIDLY.alias -> VIDLY
+                NETMIRROR.apiId, "5", NETMIRROR.alias -> NETMIRROR
+                KHDHUB.apiId, "4khdhub", "6", KHDHUB.alias -> KHDHUB
+                VIXSRC.apiId, "7", VIXSRC.alias -> VIXSRC
+                HDHUB4U.apiId, "8", HDHUB4U.alias -> HDHUB4U
+                else -> AUTO
             }
 
         fun available(mediaType: MediaType): List<SourceList> =
-            entries.filter { it.supportsTv || mediaType == MediaType.MOVIE }
+            pickerOrder.filter { it.supportsTv || mediaType == MediaType.MOVIE }
     }
 }
 
@@ -54,6 +103,11 @@ data class MediaSummary(
     val mediaType: MediaType = MediaType.MOVIE,
     val originalLanguage: String = "",
     val genreIds: List<Int> = emptyList(),
+    val voteCount: Int = 0,
+    val popularity: Double = 0.0,
+    val originCountry: List<String> = emptyList(),
+    val collectionId: Int? = null,
+    val releaseDate: String = "",
 ) {
     val key: String get() = "${mediaType.apiValue}-$id"
     val displayTitle: String get() = title.ifBlank { "Untitled" }
@@ -143,6 +197,7 @@ data class HomeRowQuery(
 data class HomeRow(
     val id: String,
     val title: String,
+    val emoji: String = "",
     val eyebrow: String = "",
     val items: List<MediaSummary>,
     val query: HomeRowQuery? = null,
@@ -170,6 +225,13 @@ data class StreamVariant(
     val quality: Int = 0,
     val codec: String = "",
     val verified: Boolean = false,
+    /**
+     * Pre-signed fallback URL from the extraction response. It is valid for
+     * four hours, so switching to it never needs another authorization call.
+     */
+    val manifestUrl: String = "",
+    /** Some CDNs (e.g. Vidly's no-referer streams) 429 if a Referer is sent. */
+    val noReferer: Boolean = false,
 ) {
     val label: String get() = if (quality > 0) "${quality}p" else type.uppercase()
 }
@@ -187,14 +249,31 @@ data class StreamResult(
     val type: String,
     val server: String?,
     val source: SourceList,
+    /**
+     * The concrete source the backend actually used. In auto mode this is the
+     * chain entry that answered (for example "vidrock"), which lets the player
+     * exclude it and move on when playback fails.
+     */
+    val resolvedSource: String = "",
     val referer: String,
     val variants: List<StreamVariant> = emptyList(),
     val variantIndex: Int = 0,
     val captionsUrl: String = "",
     val captions: List<CaptionTrack> = emptyList(),
+    /** Pre-signed, four-hour playback URL returned with the extraction. */
+    val manifestUrl: String = "",
+    val videoId: String = "",
+    val token: String = "",
+    val expiresAt: String = "",
+    /** True when the primary stream rejects Referer/Origin headers. */
+    val noReferer: Boolean = false,
 ) {
     val allVariants: List<StreamVariant>
-        get() = if (variants.isEmpty()) listOf(StreamVariant(playbackUrl, originalUrl, type)) else variants
+        get() = if (variants.isEmpty()) {
+            listOf(StreamVariant(playbackUrl, originalUrl, type, noReferer = noReferer))
+        } else {
+            variants
+        }
 
     val activeVariant: StreamVariant
         get() = allVariants.getOrElse(variantIndex.coerceIn(0, allVariants.lastIndex)) { allVariants.first() }
@@ -218,15 +297,20 @@ data class ResumeEntry(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAt: Long = System.currentTimeMillis(),
+    /** Canonical parent [SourceList.apiId] that was playing when progress was saved. */
+    val sourceApiId: String? = null,
 ) {
     val progress: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 }
 
-fun ResumeEntry.toPlayerRequest(initialSource: SourceList = SourceList.SERVER_ONE): PlayerRequest? {
+fun ResumeEntry.toPlayerRequest(initialSource: SourceList? = null): PlayerRequest? {
     val resolvedId = mediaId.takeIf { it > 0 }
         ?: mediaKey.substringAfter('-').substringBefore('-').toIntOrNull()
         ?: return null
+    val rememberedSource = initialSource
+        ?: sourceApiId?.let { SourceList.fromApi(it) }?.takeUnless { it == SourceList.AUTO }
+        ?: SourceList.AUTO
     return PlayerRequest(
         mediaId = resolvedId,
         title = title,
@@ -237,7 +321,10 @@ fun ResumeEntry.toPlayerRequest(initialSource: SourceList = SourceList.SERVER_ON
         seasonNumber = seasonNumber,
         episodeNumber = episodeNumber,
         episodeTitle = episodeTitle,
-        initialSource = initialSource,
+        initialSource = rememberedSource,
+        // Continue Watching must retry the exact saved parent server first and
+        // then walk the canonical fallback order if that server fails.
+        resumeFallback = true,
     )
 }
 
@@ -317,6 +404,12 @@ data class PlayerSourceRequest(
     val episodeNumber: Int? = null,
 )
 
+data class NextEpisode(
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val title: String? = null,
+)
+
 data class PlayerRequest(
     val mediaId: Int,
     val title: String,
@@ -327,8 +420,10 @@ data class PlayerRequest(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,
-    val initialSource: SourceList = SourceList.SERVER_ONE,
+    val initialSource: SourceList = SourceList.AUTO,
     val initialServer: String? = null,
+    /** True for Continue Watching launches that may walk the ordered fallback list. */
+    val resumeFallback: Boolean = false,
 ) {
     val mediaKey: String
         get() = when (mediaType) {

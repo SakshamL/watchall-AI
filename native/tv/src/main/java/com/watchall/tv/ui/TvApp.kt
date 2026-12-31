@@ -301,6 +301,15 @@ fun WatchAllTvApp(graph: WatchAllGraph) {
                     TvPlayerScreen(
                         viewModel = playerViewModel,
                         onBack = ::goBack,
+                        onNextEpisode = { nextRequest ->
+                            sessionCounter += 1
+                            val index = overlays.indexOfFirst { it is TvOverlay.Player }
+                            if (index >= 0) {
+                                overlays[index] = TvOverlay.Player(nextRequest, sessionCounter)
+                            } else {
+                                overlays.add(TvOverlay.Player(nextRequest, sessionCounter))
+                            }
+                        },
                     )
                 }
             }

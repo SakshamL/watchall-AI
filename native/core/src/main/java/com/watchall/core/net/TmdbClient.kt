@@ -17,6 +17,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -40,6 +42,17 @@ class TmdbClient(
     private data class CacheEntry(val value: Any, val storedAt: Long)
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+
+    /**
+     * The home composer asks for well over a dozen lists at once. TMDB rate
+     * limits bursts, so keeping four requests in flight (the same budget the
+     * web discovery layer uses) means a cold start fills every shelf instead of
+     * losing a few to 429 responses.
+     */
+    private val requestSlots = Semaphore(4)
+
+    private suspend fun fetch(url: HttpUrl): String =
+        requestSlots.withPermit { tmdbHttpClient.getText(url) }
 
     private fun requireKey() {
         if (apiKey.isBlank()) {
@@ -96,7 +109,7 @@ class TmdbClient(
         val url = apiUrl(path, params + ("language" to "en-US"))
         val dto = cached("page:${url}", ttlMs) {
             try {
-                gson.fromJson(tmdbHttpClient.getText(url), TmdbPageDto::class.java)
+                gson.fromJson(fetch(url), TmdbPageDto::class.java)
             } catch (error: JsonSyntaxException) {
                 throw IllegalStateException("TMDB returned an unreadable response.", error)
             }
@@ -199,6 +212,42 @@ class TmdbClient(
             MediaType.TV,
         ).items
 
+    suspend fun trendingAll(window: String = "week"): List<MediaSummary> =
+        getPage(
+            "trending/all/$window",
+            listOf("language" to "en-US"),
+            MediaType.MOVIE,
+        ).items
+
+    suspend fun upcoming(): List<MediaSummary> =
+        getPage(
+            "movie/upcoming",
+            listOf("language" to "en-US"),
+            MediaType.MOVIE,
+        ).items
+
+    suspend fun discover(
+        mediaType: MediaType,
+        params: List<Pair<String, String>>,
+        ttlMs: Long = 12 * 60 * 60 * 1000L,
+    ): List<MediaSummary> =
+        getPage("discover/${mediaType.apiValue}", params + ("language" to "en-US"), mediaType, ttlMs).items
+
+    suspend fun similar(id: Int, type: MediaType): List<MediaSummary> =
+        getPage("${type.apiValue}/$id/similar", listOf("language" to "en-US"), type, 30 * 24 * 60 * 60 * 1000L).items
+
+    suspend fun recommendations(id: Int, type: MediaType): List<MediaSummary> =
+        getPage("${type.apiValue}/$id/recommendations", listOf("language" to "en-US"), type, 30 * 24 * 60 * 60 * 1000L).items
+
+    suspend fun keywords(id: Int, type: MediaType): List<Int> = withContext(Dispatchers.IO) {
+        requireKey()
+        val url = apiUrl("${type.apiValue}/$id/keywords", listOf("language" to "en-US"))
+        val dto = cached("keywords:${type.apiValue}:$id", 30 * 24 * 60 * 60 * 1000L) {
+            gson.fromJson(fetch(url), TmdbKeywordsDto::class.java)
+        }
+        (dto.keywords + dto.results).map { it.id }.distinct()
+    }
+
     suspend fun rowPage(
         query: HomeRowQuery,
         page: Int,
@@ -274,7 +323,7 @@ class TmdbClient(
         requireKey()
         val url = apiUrl("genre/${type.apiValue}/list", listOf("language" to "en"))
         cached("genres:${type.apiValue}", 24 * 60 * 60_000L) {
-            gson.fromJson(tmdbHttpClient.getText(url), TmdbGenresDto::class.java)
+            gson.fromJson(fetch(url), TmdbGenresDto::class.java)
                 .genres.map { Genre(it.id, it.name) }
         }
     }
@@ -370,7 +419,7 @@ class TmdbClient(
             ),
         )
         val dto = cached("details:${type.apiValue}:$id", 5 * 60_000L) {
-            gson.fromJson(tmdbHttpClient.getText(url), TmdbDetailsDto::class.java)
+            gson.fromJson(fetch(url), TmdbDetailsDto::class.java)
         }
         dto.toDomain(type)
     }
@@ -506,7 +555,7 @@ class TmdbClient(
         )
         val dto = cached("person-credits:$personId", 10 * 60_000L) {
             gson.fromJson(
-                tmdbHttpClient.getText(url),
+                fetch(url),
                 TmdbCombinedCreditsDto::class.java,
             )
         }
@@ -524,7 +573,7 @@ class TmdbClient(
         requireKey()
         val url = apiUrl("tv/$id/season/$seasonNumber", listOf("language" to "en-US"))
         val dto = cached("season:$id:$seasonNumber", 10 * 60_000L) {
-            gson.fromJson(tmdbHttpClient.getText(url), TmdbSeasonDetailsDto::class.java)
+            gson.fromJson(fetch(url), TmdbSeasonDetailsDto::class.java)
         }
         SeasonDetails(
             seasonNumber = dto.seasonNumber,
@@ -564,6 +613,11 @@ class TmdbClient(
             mediaType = resolvedType,
             originalLanguage = originalLanguage.orEmpty(),
             genreIds = genreIds,
+            voteCount = voteCount,
+            popularity = popularity,
+            originCountry = originCountry,
+            collectionId = collection?.id,
+            releaseDate = date.orEmpty(),
         )
     }
 

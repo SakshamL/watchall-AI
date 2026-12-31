@@ -10,6 +10,7 @@ import {
   RotateCw,
   Server,
   Settings,
+  SkipForward,
   Subtitles,
   Sun,
   Volume1,
@@ -20,6 +21,7 @@ import {
 import PlayerSettings from "./PlayerSettings";
 import PlayerTimeline from "./PlayerTimeline";
 import {
+  CAPTION_SIZES,
   captionSizeKey,
   clamp,
   formatRuntime,
@@ -29,6 +31,7 @@ import {
   readStore,
   removeStore,
   resumeKey,
+  sanitizeServerText,
   serverDisplayName,
   writeStore,
 } from "./playerUtils";
@@ -36,6 +39,84 @@ import { usePlaybackEngine } from "./usePlaybackEngine";
 import "./player.css";
 
 const TOP_EDGE_GUARD = 48;
+// Keep these in sync with `.wa-captions` / `.wa-controls` in player.css.
+const CAPTION_BASE_BOTTOM = 30;
+const CAPTION_CONTROLS_GAP = 16;
+
+const cueToPlainText = (cue) => {
+  const raw = String(cue?.text || "").replace(/<br\s*\/?>/gi, "\n");
+  if (!raw) return "";
+  if (typeof DOMParser === "undefined") {
+    return raw.replace(/<[^>]+>/g, "").trim();
+  }
+  const doc = new DOMParser().parseFromString(
+    `<!doctype html><body>${raw}</body>`,
+    "text/html"
+  );
+  return (doc.body?.textContent || "").replace(/\u00a0/g, " ").trim();
+};
+
+const cueAppliesAtTime = (cue, currentTime, tolerance = 0.05) => {
+  const start = Number(cue?.startTime);
+  const end = Number(cue?.endTime);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+  // Small tolerances avoid dropping a cue on the same poll where the media
+  // clock reaches a boundary. Active-cue filtering uses a wider tolerance
+  // because the browser's cue clock and video clock can differ briefly.
+  return (
+    currentTime + tolerance >= start && currentTime <= end + tolerance
+  );
+};
+
+const collectCaptionLines = (video) => {
+  const tracks = Array.from(video?.textTracks || []);
+  const currentTime = Number(video?.currentTime) || 0;
+  const lines = [];
+  let showingTrackCount = 0;
+
+  tracks.forEach((track) => {
+    if (track.mode !== "showing") return;
+    showingTrackCount += 1;
+
+    let cues = [];
+    try {
+      cues = Array.from(track.activeCues || []).filter((cue) => {
+        const start = Number(cue?.startTime);
+        const end = Number(cue?.endTime);
+        // If an engine exposes non-standard cue timing, trust activeCues.
+        if (!Number.isFinite(start) || !Number.isFinite(end)) return true;
+        return cueAppliesAtTime(cue, currentTime, 0.25);
+      });
+    } catch {
+      cues = [];
+    }
+
+    // Some engines/browsers briefly expose an empty activeCues list while the
+    // cue itself remains in track.cues. Resolve it from the media clock so the
+    // custom overlay does not flash empty during a control-hide transition.
+    if (!cues.length) {
+      try {
+        cues = Array.from(track.cues || []).filter((cue) =>
+          cueAppliesAtTime(cue, currentTime)
+        );
+      } catch {
+        cues = [];
+      }
+    }
+
+    cues.forEach((cue) => {
+      const text = cueToPlainText(cue);
+      if (text && !lines.includes(text)) lines.push(text);
+    });
+  });
+
+  return { lines, showingTrackCount, trackCount: tracks.length };
+};
+
+// Subtitle files often leave 80-200ms gaps between adjacent cues. Bridge only
+// those short gaps; longer gaps still clear the caption as expected.
+const CAPTION_EMPTY_HOLD_MS = 240;
+const CAPTION_TRACK_RECOVERY_MS = 1000;
 
 const focusableIn = (root) => {
   if (!root) return [];
@@ -69,18 +150,26 @@ function useDelayedFlag(value, delay = 260) {
 const normalizeFatalError = (sourceError, snapshotError) => {
   if (sourceError) {
     if (typeof sourceError === "string") {
-      return { title: "Unable to load the video", message: sourceError, retry: true };
+      return {
+        title: "Unable to load the video",
+        message: sanitizeServerText(sourceError),
+        retry: true,
+      };
     }
     return {
       title: sourceError.title || "Unable to load the video",
-      message: sourceError.message || sourceError.error || "Try again in a moment.",
+      message: sanitizeServerText(
+        sourceError.message || sourceError.error || "Try again in a moment."
+      ),
       retry: true,
     };
   }
   if (snapshotError) {
     return {
       title: snapshotError.title || "Playback error",
-      message: snapshotError.message || "Try again or choose another server.",
+      message: sanitizeServerText(
+        snapshotError.message || "Try again or choose another server."
+      ),
       retry: true,
     };
   }
@@ -107,7 +196,10 @@ export default function WatchPlayer({
   bothSourcesFailed = false,
   onBack,
   onFatalPlaybackError,
+  autoMode = false,
   notice,
+  nextEpisode = null,
+  onNextEpisode,
 }) {
   const [profile] = useState(() => getDeviceProfile());
   const engine = usePlaybackEngine({
@@ -117,6 +209,7 @@ export default function WatchPlayer({
     mediaId,
     originalLanguage,
     onFatalError: onFatalPlaybackError,
+    autoMode,
   });
   const {
     snapshot,
@@ -140,6 +233,7 @@ export default function WatchPlayer({
   } = engine;
 
   const rootRef = useRef(null);
+  const controlsPanelRef = useRef(null);
   const settingsRef = useRef(null);
   const helpRef = useRef(null);
   const playBtnRef = useRef(null);
@@ -162,11 +256,13 @@ export default function WatchPlayer({
   const errorPrimaryRef = useRef(null);
   const tvFocusedRef = useRef(false);
   const brightnessRef = useRef(1);
+  const captionRecoveryAtRef = useRef(0);
   const uiVisibleRef = useRef(true);
   const settingsOpenRef = useRef(false);
   const helpOpenRef = useRef(false);
   const errorOpenRef = useRef(false);
   const isPlayingRef = useRef(false);
+  const activeServerRef = useRef(activeServer);
 
   const [uiVisible, setUiVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -175,12 +271,15 @@ export default function WatchPlayer({
   const [captionSize, setCaptionSize] = useState(() =>
     readStore(captionSizeKey, "default")
   );
+  const [captionCues, setCaptionCues] = useState([]);
+  const [captionLift, setCaptionLift] = useState(0);
   const [toast, setToast] = useState(null);
   const [announcement, setAnnouncement] = useState({ id: 0, text: "" });
   const [seekFlash, setSeekFlash] = useState(null);
   const [gestureHud, setGestureHud] = useState(null);
   const [brightness, setBrightness] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [videoFullscreen, setVideoFullscreen] = useState(false);
   const [loadingElapsed, setLoadingElapsed] = useState(0);
 
   const isPlaying = snapshot.status === "playing";
@@ -209,10 +308,12 @@ export default function WatchPlayer({
     !fatalError && (preparing || snapshot.status === "loading");
   const buffering = useDelayedFlag(snapshot.isBuffering, 250);
   const uiShown = uiVisible || !isPlaying || settingsOpen || helpOpen;
+  const controlsMounted = !loadingVisible && !fatalError && !isEnded;
   const title = metadata?.title || "Now playing";
   const serverIsBusy = !!switchingServer;
   const hasCaptions = snapshot.textTracks.length > 0;
   const captionsOn = snapshot.textTrack >= 0;
+  const customCaptions = !profile.isIOS;
   const liveWindowDuration = Math.max(
     0,
     snapshot.seekableEnd - snapshot.seekableStart
@@ -238,6 +339,161 @@ export default function WatchPlayer({
       snapshot.status === "ready" ||
       snapshot.status === "idle" ||
       snapshot.autoplayBlocked);
+
+  useEffect(() => {
+    if (!captionsOn || !customCaptions) {
+      setCaptionCues((previous) => (previous.length ? [] : previous));
+      return undefined;
+    }
+    const video = videoRef.current;
+    if (!video) return undefined;
+
+    let cancelled = false;
+    let emptyHoldTimer = null;
+
+    const clearEmptyHold = () => {
+      if (emptyHoldTimer !== null) {
+        window.clearTimeout(emptyHoldTimer);
+        emptyHoldTimer = null;
+      }
+    };
+
+    const applyCaptionLines = (next) => {
+      if (cancelled) return;
+      if (next.length) {
+        clearEmptyHold();
+        setCaptionCues((previous) => {
+          if (
+            previous.length === next.length &&
+            previous.every((line, index) => line === next[index])
+          ) {
+            return previous;
+          }
+          return next;
+        });
+        return;
+      }
+
+      // Do not blank immediately on one empty activeCues poll. Real subtitle
+      // files have short gaps, and some engines update activeCues a tick after
+      // timeupdate. The hold is cleared as soon as a new cue arrives.
+      if (emptyHoldTimer === null) {
+        emptyHoldTimer = window.setTimeout(() => {
+          emptyHoldTimer = null;
+          if (!cancelled) {
+            setCaptionCues((previous) => (previous.length ? [] : previous));
+          }
+        }, CAPTION_EMPTY_HOLD_MS);
+      }
+    };
+
+    const readCues = () => {
+      if (cancelled) return;
+      const result = collectCaptionLines(video);
+
+      // A browser/engine can occasionally flip the selected TextTrack back to
+      // hidden/disabled during fullscreen or track-list updates. Reapply the
+      // selected track instead of leaving the overlay empty until the user
+      // opens the subtitle menu.
+      if (
+        result.lines.length === 0 &&
+        result.showingTrackCount === 0 &&
+        result.trackCount > 0 &&
+        snapshot.textTrack >= 0
+      ) {
+        const now = Date.now();
+        if (now - captionRecoveryAtRef.current > CAPTION_TRACK_RECOVERY_MS) {
+          captionRecoveryAtRef.current = now;
+          const selectedTrack = video.textTracks?.[snapshot.textTrack];
+          try {
+            if (selectedTrack) selectedTrack.mode = "showing";
+            else setTextTrack(snapshot.textTrack);
+          } catch {
+            setTextTrack(snapshot.textTrack);
+          }
+        }
+      }
+
+      applyCaptionLines(result.lines);
+    };
+
+    const tracks = video.textTracks;
+    const attachCueListeners = () => {
+      Array.from(tracks || []).forEach((track) => {
+        track.addEventListener?.("cuechange", readCues);
+      });
+    };
+    const handleTrackListChange = () => {
+      attachCueListeners();
+      readCues();
+    };
+
+    readCues();
+    attachCueListeners();
+    const timer = window.setInterval(readCues, 80);
+    tracks?.addEventListener?.("change", readCues);
+    tracks?.addEventListener?.("addtrack", handleTrackListChange);
+    tracks?.addEventListener?.("removetrack", handleTrackListChange);
+    video.addEventListener("timeupdate", readCues);
+    video.addEventListener("seeked", readCues);
+
+    return () => {
+      cancelled = true;
+      clearEmptyHold();
+      window.clearInterval(timer);
+      tracks?.removeEventListener?.("change", readCues);
+      tracks?.removeEventListener?.("addtrack", handleTrackListChange);
+      tracks?.removeEventListener?.("removetrack", handleTrackListChange);
+      Array.from(tracks || []).forEach((track) => {
+        track.removeEventListener?.("cuechange", readCues);
+      });
+      video.removeEventListener("timeupdate", readCues);
+      video.removeEventListener("seeked", readCues);
+    };
+  }, [
+    captionsOn,
+    customCaptions,
+    setTextTrack,
+    snapshot.engine,
+    snapshot.textTrack,
+    snapshot.textTracks.length,
+    videoRef,
+  ]);
+
+  useEffect(() => {
+    if (!uiShown || !controlsMounted) {
+      setCaptionLift((previous) => (previous === 0 ? previous : 0));
+      return undefined;
+    }
+    const root = rootRef.current;
+    const controls = controlsPanelRef.current;
+    if (!root || !controls) {
+      setCaptionLift((previous) => (previous === 0 ? previous : 0));
+      return undefined;
+    }
+    const measure = () => {
+      const rootRect = root.getBoundingClientRect();
+      const controlsRect = controls.getBoundingClientRect();
+      const panelTopOffset = Math.max(0, rootRect.bottom - controlsRect.top);
+      const next = Math.max(
+        0,
+        panelTopOffset + CAPTION_CONTROLS_GAP - CAPTION_BASE_BOTTOM
+      );
+      setCaptionLift((previous) =>
+        Math.abs(previous - next) < 0.5 ? previous : Math.round(next)
+      );
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(root);
+    observer?.observe(controls);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [controlsMounted, isFullscreen, uiShown]);
 
   useEffect(() => {
     if (!loadingVisible) {
@@ -516,6 +772,8 @@ export default function WatchPlayer({
       } else if (action === "caption-size") {
         setCaptionSize(rawValue);
         writeStore(captionSizeKey, rawValue);
+        const size = CAPTION_SIZES.find((item) => item.id === rawValue);
+        announce(`Caption size: ${size?.label || rawValue}`);
       }
     },
     [
@@ -528,6 +786,28 @@ export default function WatchPlayer({
       snapshot,
     ]
   );
+
+  const enterNativeVideoFullscreen = useCallback(async () => {
+    const video = videoRef.current;
+    if (!video) return false;
+    try {
+      if (video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+        return true;
+      }
+      if (video.requestFullscreen) {
+        await video.requestFullscreen();
+        return true;
+      }
+      if (video.webkitRequestFullscreen) {
+        video.webkitRequestFullscreen();
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }, [videoRef]);
 
   const enterPlayerFullscreen = useCallback(
     async (silent = false) => {
@@ -549,32 +829,43 @@ export default function WatchPlayer({
           root.webkitRequestFullscreen();
           return true;
         }
-        if (video?.webkitEnterFullscreen) {
-          video.webkitEnterFullscreen();
-          return true;
-        }
+        if (await enterNativeVideoFullscreen()) return true;
         if (!silent) showToast("Fullscreen is not supported on this device.");
         return false;
       } catch {
+        // Some mobile browsers reject container fullscreen but can still put
+        // the video element itself into fullscreen. In that mode the native
+        // text-track renderer must stay enabled because the DOM overlay is not
+        // part of the fullscreen video top layer.
+        if (await enterNativeVideoFullscreen()) return true;
         if (!silent) showToast("Fullscreen is not available right now.");
         return false;
       }
     },
-    [profile.isIOS, showToast, videoRef]
+    [enterNativeVideoFullscreen, profile.isIOS, showToast, videoRef]
   );
 
   const toggleFullscreen = useCallback(async () => {
-    if (document.fullscreenElement || document.webkitFullscreenElement) {
+    const video = videoRef.current;
+    const nativeVideoFullscreen =
+      video?.webkitDisplayingFullscreen === true &&
+      document.fullscreenElement !== video;
+    if (
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      nativeVideoFullscreen
+    ) {
       try {
         if (document.exitFullscreen) await document.exitFullscreen();
-        else document.webkitExitFullscreen?.();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        else if (video?.webkitExitFullscreen) video.webkitExitFullscreen();
       } catch {
         showToast("Could not exit fullscreen right now.");
       }
       return;
     }
     await enterPlayerFullscreen(false);
-  }, [enterPlayerFullscreen, showToast]);
+  }, [enterPlayerFullscreen, showToast, videoRef]);
 
   useEffect(() => {
     if (!profile.isTV || autoFullscreenTriedRef.current) return undefined;
@@ -609,13 +900,27 @@ export default function WatchPlayer({
   }, [enterPlayerFullscreen, profile.isTV, snapshot.status]);
 
   useEffect(() => {
-    const sync = () =>
-      setIsFullscreen(
-        !!(document.fullscreenElement || document.webkitFullscreenElement)
-      );
     const video = videoRef.current;
-    const begin = () => setIsFullscreen(true);
-    const end = () => setIsFullscreen(false);
+    const sync = () => {
+      const fullscreenElement =
+        document.fullscreenElement || document.webkitFullscreenElement || null;
+      const isNativeVideo =
+        fullscreenElement === video ||
+        (!fullscreenElement && video?.webkitDisplayingFullscreen === true);
+      setIsFullscreen(
+        Boolean(fullscreenElement) || video?.webkitDisplayingFullscreen === true
+      );
+      setVideoFullscreen(isNativeVideo);
+    };
+    const begin = () => {
+      setIsFullscreen(true);
+      setVideoFullscreen(true);
+    };
+    const end = () => {
+      setIsFullscreen(false);
+      setVideoFullscreen(false);
+    };
+    sync();
     document.addEventListener("fullscreenchange", sync);
     document.addEventListener("webkitfullscreenchange", sync);
     video?.addEventListener("webkitbeginfullscreen", begin);
@@ -651,13 +956,35 @@ export default function WatchPlayer({
 
   useEffect(() => {
     if (!notice) return;
-    const text = typeof notice === "string" ? notice : notice.text;
+    const text = sanitizeServerText(
+      typeof notice === "string" ? notice : notice.text
+    );
     if (!text) return;
     showToast(text, {
       tone: typeof notice === "object" ? notice.tone : "default",
       duration: typeof notice === "object" ? notice.duration : undefined,
     });
   }, [notice, showToast]);
+
+  useEffect(() => {
+    activeServerRef.current = activeServer;
+  }, [activeServer]);
+
+  // Persist the currently playing parent server as soon as it is known. The
+  // periodic position save preserves it too, but this makes Continue Watching
+  // return to the exact server even if the viewer leaves within five seconds.
+  useEffect(() => {
+    if (!mediaId || !activeServer) return undefined;
+    const key = resumeKey(mediaId);
+    const existing = readStore(key, null);
+    writeStore(key, {
+      ...(existing && typeof existing === "object" ? existing : {}),
+      position: Number(existing?.position) || 0,
+      updated: Date.now(),
+      server: activeServer,
+    });
+    return undefined;
+  }, [activeServer, mediaId]);
 
   useEffect(() => {
     if (!mediaId) return undefined;
@@ -673,7 +1000,13 @@ export default function WatchPlayer({
         return;
       }
       if (current > 5) {
-        writeStore(key, { position: current, updated: Date.now() });
+        const existing = readStore(key, null);
+        writeStore(key, {
+          ...(existing && typeof existing === "object" ? existing : {}),
+          position: current,
+          updated: Date.now(),
+          server: activeServerRef.current || existing?.server || "",
+        });
       }
     };
     const onVisibilityChange = () => {
@@ -1447,7 +1780,10 @@ export default function WatchPlayer({
       data-ios={profile.isIOS ? "true" : "false"}
       data-ui={uiShown ? "visible" : "hidden"}
       data-caption-size={captionSize}
+      data-custom-captions={customCaptions ? "true" : "false"}
       data-fullscreen={isFullscreen ? "true" : "false"}
+      data-video-fullscreen={videoFullscreen ? "true" : "false"}
+      style={{ "--wa-caption-lift": `${captionLift}px` }}
       onPointerMove={handleActivity}
       onPointerDown={handleActivity}
       onFocusCapture={handleActivity}
@@ -1462,6 +1798,16 @@ export default function WatchPlayer({
         aria-label={metadata?.title ? `Video player for ${metadata.title}` : "Video player"}
         style={brightness !== 1 ? { filter: `brightness(${brightness})` } : undefined}
       />
+
+      {customCaptions && captionsOn ? (
+        <div className="wa-captions" aria-hidden="true">
+          {captionCues.map((text, index) => (
+            <div className="wa-caption-cue" key={`${index}-${text}`}>
+              {text}
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       <div
         className="wa-gesture-layer"
@@ -1654,8 +2000,8 @@ export default function WatchPlayer({
             </div>
             {bothSourcesFailed && !serverIsBusy ? (
               <p className="wa-error-note">
-                Both server lists were tried. Try again, choose a specific
-                server, or go back.
+                Multiple servers were tried. Try again, choose another server,
+                or go back.
               </p>
             ) : null}
             {serverIsBusy ? (
@@ -1699,9 +2045,19 @@ export default function WatchPlayer({
             <p className="wa-ended-kicker">Finished</p>
             <h2>{title}</h2>
             <div className="wa-error-actions">
+              {nextEpisode ? (
+                <button
+                  type="button"
+                  className="wa-primary-btn"
+                  onClick={() => onNextEpisode?.()}
+                  data-focusable="true"
+                >
+                  <SkipForward size={18} /> Next episode
+                </button>
+              ) : null}
               <button
                 type="button"
-                className="wa-primary-btn"
+                className={nextEpisode ? "wa-secondary-btn" : "wa-primary-btn"}
                 onClick={() => {
                   seek(0);
                   play();
@@ -1724,8 +2080,8 @@ export default function WatchPlayer({
         </div>
       ) : null}
 
-      {!loadingVisible && !fatalError && !isEnded ? (
-        <div className="wa-controls">
+      {controlsMounted ? (
+        <div ref={controlsPanelRef} className="wa-controls">
           <div
             className="wa-bottom"
             onPointerEnter={() => setHoverChrome(true)}

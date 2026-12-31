@@ -310,7 +310,11 @@ fun PosterCard(
         )
         Spacer(Modifier.height(3.dp))
         Text(
-            text = listOf(media.year, media.mediaType.label).filter { it.isNotBlank() }.joinToString(" · "),
+            text = listOf(
+                media.year,
+                media.mediaType.label,
+                if (media.voteCount > 0) Formatters.compactNumber(media.voteCount) + " votes" else "",
+            ).filter { it.isNotBlank() }.joinToString(" · "),
             style = MaterialTheme.typography.labelSmall,
             color = WatchColors.TextMuted,
             maxLines = 1,

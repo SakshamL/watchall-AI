@@ -16,8 +16,30 @@ const cors = require("cors");
 const axios = require("axios");
 const http = require("http");
 const https = require("https");
+const { pipeline } = require("stream");
 const { URL } = require("url");
 const { extractVidnest, buildEmbedPage } = require("./vidnest-extractor.cjs");
+const {
+  probeCors,
+  getText: getSourceText,
+  firstInOrder: firstSourceInOrder,
+} = require("./sources/http.cjs");
+const { resolveNetMirror } = require("./sources/netmirror.cjs");
+const { resolveKhdHub } = require("./sources/khdhub.cjs");
+const { resolveVixSrc } = require("./sources/vixsrc.cjs");
+const { resolveChain } = require("./sources/chain.cjs");
+const { resolveHdhub4u } = require("./sources/hdhub4u.cjs");
+const { resolveMovy } = require("./sources/movy.cjs");
+const { resolveVidRock } = require("./sources/vidrock.cjs");
+const { resolveVidly } = require("./sources/vidly.cjs");
+const {
+  attachPlayback,
+  signedPlaybackPath,
+  verifySignature,
+  playlistCacheControl,
+  segmentCacheControl,
+  typeForUrl,
+} = require("./playback.cjs");
 
 // puppeteer-extra is used with the stealth plugin for local Chrome launches.
 // Browserless provides its own stealth layer when running on Vercel.
@@ -352,38 +374,6 @@ function initCacheSet(key, buffer, contentType) {
   initCacheBytes += buffer.length;
 }
 
-async function prefetch(url, referer) {
-  const key = cacheKeyFor(url, referer);
-  if (cacheGet(key)) return;
-  try {
-    const refererHeaders = referer
-      ? { Referer: referer, Origin: new URL(referer).origin }
-      : {};
-    const res = await axios({
-      method: "GET",
-      url,
-      responseType: "arraybuffer",
-      timeout: 15000,
-      headers: {
-        ...CDN_HEADERS,
-        ...refererHeaders,
-        "Accept-Encoding": "identity",
-      },
-      httpAgent,
-      httpsAgent,
-      maxContentLength: MAX_CACHE_ENTRY_BYTES,
-      validateStatus: (status) => status >= 200 && status < 300,
-    });
-    cacheSet(
-      key,
-      Buffer.from(res.data),
-      res.headers["content-type"] || "video/mp2t"
-    );
-  } catch (error) {
-    void error;
-  }
-}
-
 function parseTargetUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let url;
@@ -484,6 +474,11 @@ function proxyTemplateUrl(target) {
 }
 
 function targetFromRequest(req) {
+  // Pre-signed playback URLs carry the target explicitly; Express 5 exposes
+  // req.query as a read-only getter, so it cannot be rewritten in place.
+  if (req.signedPlayback && req.signedPlayback.target) {
+    return String(req.signedPlayback.target);
+  }
   const original = req.originalUrl || "";
   const path = original.split("?")[0];
   if (path.startsWith("/api/proxy/")) {
@@ -628,10 +623,152 @@ async function probeStream(url, kind) {
 // For some titles every HLS server answers 404 and the player falls back to a
 // direct MP4 — so detection must catch multiple formats, not just ".m3u8".
 
+// ─── CORS decision for a resolved stream ──────────────────────────────────────
+// The whole performance story depends on whether the browser may read the media
+// directly. `Access-Control-Allow-Origin: *` is the only value that works for an
+// arbitrary app origin, so anything else (including a echoed origin) forces the
+// proxy path. We probe without a Referer because that is what a cross-origin
+// browser request actually carries.
+async function corsOpen(url, timeout = 5000) {
+  let probe = await probeCors(url, {}, timeout);
+  if (probe.corsOk) return probe;
+  // Some CDNs only emit the header when an Origin is present.
+  const retry = await probeCors(url, { Origin: "https://watchall-app.vercel.app" }, timeout);
+  if (retry.corsOk) return retry;
+  return probe;
+}
+
+async function hlsCorsOk(url, depth = 0) {
+  const probe = await corsOpen(url);
+  if (!probe.corsOk) return false;
+  try {
+    const { status, body } = await getSourceText(url, { timeout: 6000 });
+    if (status !== 200 || !body || !String(body).includes("#EXTM3U")) return false;
+    const lines = String(body)
+      .split(/\\r?\\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+    if (String(body).includes("#EXT-X-STREAM-INF") && depth < 2 && lines[0]) {
+      return hlsCorsOk(new URL(lines[0], url).toString(), depth + 1);
+    }
+    const segment = lines[0];
+    if (!segment) return false;
+    const segUrl = new URL(segment, url).toString();
+    const segProbe = await corsOpen(segUrl);
+    return segProbe.corsOk;
+  } catch {
+    return false;
+  }
+}
+
+async function applyCorsDecision(data, { label = "" } = {}) {
+  if (!data || typeof data !== "object") return data;
+
+  // Streams that need a specific Referer (e.g. playdrive.vip sealed HLS)
+  // cannot be fetched by a browser directly, because the browser sends our
+  // own origin as the Referer. Force them through the proxy, which injects
+  // the correct Referer.
+  if (data.requireReferer && !data.primaryNoReferer) {
+    data.forceProxy = true;
+    data.cors = { ok: false, kind: "referer" };
+    console.log(`[cors] ${label || data.source || "stream"} referer-required -> proxy`);
+    return data;
+  }
+
+  const candidates = [];
+  const push = (url, type) => {
+    if (!url) return;
+    if (candidates.some((item) => item.url === url)) return;
+    candidates.push({ url, type: type || data.type || "" });
+  };
+  push(data.streamUrl, data.type);
+  (Array.isArray(data.candidates) ? data.candidates : []).forEach((item) => {
+    if (item && item.url) push(item.url, item.type);
+  });
+
+  if (!candidates.length) {
+    data.forceProxy = true;
+    data.cors = { ok: false, reason: "no-candidate" };
+    return data;
+  }
+
+  const mp4 = candidates.find((item) => String(item.type || "").toLowerCase() === "mp4");
+  const target = mp4 || candidates[0];
+  const kind = String(target.type || "").toLowerCase();
+
+  try {
+    if (kind === "hls") {
+      const ok = await hlsCorsOk(target.url);
+      data.forceProxy = !ok;
+      data.cors = { ok, kind: "hls" };
+    } else {
+      const probe = await corsOpen(target.url);
+      data.forceProxy = !probe.corsOk;
+      data.cors = {
+        ok: probe.corsOk,
+        kind: kind || "mp4",
+        status: probe.status,
+        allow: probe.allow,
+        ms: probe.ms,
+      };
+    }
+  } catch (error) {
+    data.forceProxy = true;
+    data.cors = { ok: false, kind, error: String(error?.message || error).slice(0, 120) };
+  }
+
+  // Direct playback only makes sense for MP4; never let a CORS-open MP4 get
+  // shadowed by a DASH/HLS ladder that still needs the proxy.
+  if (data.forceProxy === false && mp4) {
+    data.preferDash = false;
+  }
+
+  console.log(
+    `[cors] ${label || data.source || "stream"} ${kind || "?"} → ${data.forceProxy ? "proxy" : "direct"}${
+      data.cors?.allow ? ` (ACAO: ${data.cors.allow})` : ""
+    }`
+  );
+  return data;
+}
+
+// Every successful extraction is answered with a ready-to-play signed URL, so
+// the client never has to ask a second time before the first byte. The
+// decorator also refreshes the expiry when a payload comes from the cache.
+app.use("/api/extract", (req, res, next) => {
+  const sendJson = res.json.bind(res);
+  res.json = (payload) => {
+    try {
+      if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+        const hasStream =
+          Boolean(payload.streamUrl) ||
+          (Array.isArray(payload.candidates) && payload.candidates.length > 0);
+        if (hasStream) {
+          const q = req.query || {};
+          attachPlayback(payload, {
+            source: String(q.source || ""),
+            type: String(q.type || "movie"),
+            tmdb: String(q.tmdb || ""),
+            season: String(q.season || ""),
+            episode: String(q.episode || ""),
+          });
+        }
+      }
+    } catch (error) {
+      console.warn("[playback] Could not sign playback URL:", error.message);
+    }
+    return sendJson(payload);
+  };
+  next();
+});
+
 app.get("/api/extract", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const { tmdb, type = "movie", season, episode } = req.query;
   const rawSource = String(req.query.source || "").trim().toLowerCase();
+  const excludeSources = String(req.query.exclude || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
   const source =
     rawSource === "vidnest" || rawSource === "2"
       ? "vidnest"
@@ -643,7 +780,23 @@ app.get("/api/extract", async (req, res) => {
           rawSource === "3" ||
           rawSource === "4"
         ? "netnaija"
-        : "viduki";
+        : rawSource === "netmirror" || rawSource === "5"
+          ? "netmirror"
+          : rawSource === "khdhub" || rawSource === "4khdhub" || rawSource === "6"
+            ? "khdhub"
+            : rawSource === "vixsrc" || rawSource === "7"
+              ? "vixsrc"
+              : rawSource === "hdhub4u" || rawSource === "8"
+                ? "hdhub4u"
+                : rawSource === "movy" || rawSource === "9"
+                  ? "movy"
+                  : rawSource === "vidrock" || rawSource === "10"
+                    ? "vidrock"
+                    : rawSource === "vidly" || rawSource === "11"
+                      ? "vidly"
+                      : rawSource === "auto" || rawSource === "fastest" || rawSource === "0"
+                        ? "auto"
+                        : "viduki";
   const forcedSrv =
     typeof req.query.srv === "string" ? req.query.srv.trim().replace(/[^A-Za-z]/g, "") : "";
   // TMDB original_language of the title (e.g. "hi"). Hindi titles get Viduki's
@@ -699,10 +852,6 @@ app.get("/api/extract", async (req, res) => {
   }
 
   if (source === "netnaija") {
-    if (!/^\d{1,10}$/.test(String(tmdb))) {
-      return res.status(400).json({ error: "A numeric TMDB id is required." });
-    }
-
     const cacheKey = `netnaija:${type}:${tmdb}:${season || ""}:${episode || ""}`;
     const cached = getCachedExtract(cacheKey);
     if (cached) {
@@ -711,122 +860,274 @@ app.get("/api/extract", async (req, res) => {
     }
 
     try {
-      // The client may already know the title/year (web sends them), but the
-      // native apps only send the TMDB id. Reading TMDB here keeps both paths
-      // identical and guarantees the title we match against is canonical.
       const queryTitle =
         typeof req.query.title === "string" ? req.query.title.trim() : "";
       const queryYear =
         typeof req.query.year === "string" ? req.query.year.trim() : "";
-      let meta = { title: queryTitle, year: queryYear, originalLanguage: "" };
-      try {
-        const tmdbMeta = await fetchTmdbMeta(tmdb, type);
-        meta = {
-          title: queryTitle || tmdbMeta.title,
-          year: queryYear || tmdbMeta.year,
-          originalLanguage: tmdbMeta.originalLanguage,
-        };
-      } catch (metaError) {
-        console.warn(
-          `[netnaija] TMDB metadata lookup failed: ${metaError.message}`
-        );
-        if (!meta.title) {
-          return res.status(502).json({
-            error:
-              "Server List 3 could not read this title's details. Try another server list.",
-          });
-        }
-      }
-
-      console.log(
-        `[netnaija] Searching: tmdb=${tmdb} type=${type} title="${meta.title}" year=${meta.year || "-"}`
-      );
-      const items = await searchNetnaija(meta.title);
-      const match = pickNetnaijaMatch(items, {
-        title: meta.title,
-        year: meta.year,
-        mediaType: type,
+      const data = await resolveNetnaijaSource({
+        tmdb,
+        type,
+        season,
+        episode,
+        title: queryTitle,
+        year: queryYear,
       });
-
-      if (!match) {
-        console.log(
-          `[netnaija] No confident match for "${meta.title}" (${meta.year || "?"}) among ${items.length} results`
-        );
-        return res.status(404).json({
-          error:
-            `Server List 3 (Netnaija) doesn't have "${meta.title}"` +
-            `${meta.year ? ` (${meta.year})` : ""}. Try another server list.`,
-        });
-      }
-
-      console.log(
-        `[netnaija] Matched: "${match.title}" (${releaseYearOf(match) || "?"}) slug=${match.detailPath}`
-      );
-
-      const detailData = await fetchNetnaijaDetail(match.detailPath);
-      const subject = detailData.subject;
-      const subjectType = Number(subject.subjectType);
-      const seasons = Array.isArray(detailData.resource?.seasons)
-        ? detailData.resource.seasons
-        : [];
-
-      let se;
-      let ep;
-      if (subjectType === 1) {
-        se = 0;
-        ep = 0;
-      } else {
-        const requestedSe = Number(season);
-        const requestedEp = Number(episode);
-        const seasonNumbers = seasons.map((item) => Number(item.se));
-        se =
-          Number.isFinite(requestedSe) && seasonNumbers.includes(requestedSe)
-            ? requestedSe
-            : seasons.length
-              ? Number(seasons[0].se)
-              : 1;
-        const seasonInfo = seasons.find((item) => Number(item.se) === se);
-        const maxEp = Number(seasonInfo?.maxEp) || 0;
-        ep =
-          Number.isFinite(requestedEp) && requestedEp > 0
-            ? requestedEp
-            : 1;
-        if (maxEp > 0 && ep > maxEp) ep = maxEp;
-      }
-
-      const playData = await fetchNetnaijaPlay({
-        subjectId: subject.subjectId,
-        se,
-        ep,
-        slug: match.detailPath,
-      });
-
-      if (!netnaijaHasPlayable(playData)) {
-        console.log(
-          `[netnaija] No playable stream for "${match.title}" (slug=${match.detailPath})`
-        );
-        return res.status(502).json({
-          error: `Server List 3 found "${match.title}" on Netnaija but no playable stream is available. Try another server list.`,
-        });
-      }
-
-      const data = buildNetnaijaResult({
-        detailData,
-        playData,
-        slug: match.detailPath,
-        se,
-        ep,
-      });
+      await applyCorsDecision(data, { label: "netnaija" });
       setCachedExtract(cacheKey, data);
       console.log(
-        `[netnaija] Result: type=${data.type} streams=${data.streams.length} hls=${data.hls.length} dash=${data.dash.length}`
+        `[netnaija] Result: type=${data.type} streams=${data.streams?.length || 0} forceProxy=${data.forceProxy}`
       );
       return res.json(data);
     } catch (error) {
       console.error(`[netnaija] Error: ${error.message}`);
+      const status = Number(error?.status) || 502;
+      const message =
+        status === 404 || status === 502
+          ? error.message
+          : "Server List 3 could not find a playable stream for this title. Try another server list.";
+      return res.status(status).json({ error: message });
+    }
+  }
+
+  if (source === "netmirror") {
+    const cacheKey = `netmirror:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[netmirror] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const data = await resolveNetMirror({ tmdb, type, season, episode });
+      if (!data) {
+        return res.status(404).json({
+          error: "NetMirror doesn't have this title. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "netmirror" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[netmirror] Error: ${error.message}`);
       return res.status(502).json({
-        error:
-          "Server List 3 could not find a playable stream for this title. Try another server list.",
+        error: "NetMirror could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "khdhub") {
+    const cacheKey = `khdhub:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[khdhub] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
+      const data = await resolveKhdHub({
+        tmdb,
+        type,
+        season,
+        episode,
+        title: meta?.title || "",
+        year: meta?.year || "",
+      });
+      if (!data) {
+        return res.status(404).json({
+          error: "4KHDHub doesn't have this title. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "khdhub" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[khdhub] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "4KHDHub could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "vixsrc") {
+    const cacheKey = `vixsrc:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[vixsrc] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const data = await resolveVixSrc({ tmdb, type, season, episode });
+      if (!data) {
+        return res.status(404).json({
+          error: "VixSrc doesn't have this title. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "vixsrc" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[vixsrc] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "VixSrc could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "hdhub4u") {
+    const cacheKey = `hdhub4u:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[hdhub4u] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
+      const data = await resolveHdhub4u({
+        tmdb,
+        type,
+        season,
+        episode,
+        title: meta?.title || (typeof req.query.title === "string" ? req.query.title.trim() : ""),
+        year: meta?.year || (typeof req.query.year === "string" ? req.query.year.trim() : ""),
+      });
+      if (!data) {
+        return res.status(404).json({
+          error: "HDHub4u doesn't have this title. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "hdhub4u" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[hdhub4u] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "HDHub4u could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "vidrock") {
+    const cacheKey = `vidrock:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[vidrock] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const data = await resolveVidRock({ tmdb, type, season, episode });
+      if (!data) {
+        return res.status(404).json({
+          error: "VidRock could not find a playable stream. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "vidrock" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[vidrock] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "VidRock could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "vidly") {
+    const cacheKey = `vidly:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[vidly] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const data = await resolveVidly({ tmdb, type, season, episode });
+      if (!data) {
+        return res.status(404).json({
+          error: "Vidly could not find a playable stream. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "vidly" });
+      setCachedExtract(cacheKey, data);
+      console.log(
+        `[vidly] Result: type=${data.type} candidates=${data.candidates?.length || 0} forceProxy=${data.forceProxy}`
+      );
+      return res.json(data);
+    } catch (error) {
+      console.error(`[vidly] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "Vidly could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "movy") {
+    const cacheKey = `movy:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[movy] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
+      const data = await resolveMovy({
+        tmdb,
+        type,
+        season,
+        episode,
+        title: meta?.title || (typeof req.query.title === "string" ? req.query.title.trim() : ""),
+        year: meta?.year || (typeof req.query.year === "string" ? req.query.year.trim() : ""),
+        imdbId: "",
+      });
+      if (!data) {
+        return res.status(404).json({
+          error: "Movy could not find a playable stream. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "movy" });
+      setCachedExtract(cacheKey, data);
+      return res.json(data);
+    } catch (error) {
+      console.error(`[movy] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "Movy could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
+  if (source === "auto") {
+    const cacheKey = `auto:${type}:${tmdb}:${season || ""}:${episode || ""}:${excludeSources.slice().sort().join(",")}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[auto] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
+      const { resolveChain } = require("./sources/chain.cjs");
+      const { result, diagnostics, ms } = await resolveChain(
+        { tmdb, type, season, episode, title: meta?.title || "", year: meta?.year || "", exclude: excludeSources },
+        {
+          resolveNetnaija: resolveNetnaijaSource,
+          resolveHdhub4uFn: resolveHdhub4u,
+          resolveMovyFn: resolveMovy,
+          resolveVidRockFn: resolveVidRock,
+          resolveVidlyFn: resolveVidly,
+        }
+      );
+      if (!result) {
+        return res.status(502).json({
+          error: "No server list could find a playable stream for this title.",
+          diagnostics,
+        });
+      }
+      await applyCorsDecision(result, { label: `auto:${result.source}` });
+      setCachedExtract(cacheKey, result);
+      console.log(
+        `[auto] Result: source=${result.source} type=${result.type} forceProxy=${result.forceProxy} ms=${ms}`
+      );
+      return res.json(result);
+    } catch (error) {
+      console.error(`[auto] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "Auto selection failed. Try a specific server list.",
       });
     }
   }
@@ -1260,7 +1561,7 @@ app.get("/api/extract", async (req, res) => {
           ]
         : [],
       candidates: buildCandidateList(picked, pickedKind, candidates, browserOk),
-      forceProxy: false,
+      forceProxy: true,
     };
     setCachedExtract(cacheKey, result);
     console.log(`[extract] Result: srv=${activeServer} type=${streamType}`);
@@ -1456,6 +1757,45 @@ app.get("/api/media-info", async (req, res) => {
 
 // ─── 2. PROXY — playlists, manifests, media ranges, and cache ────────────────
 
+// Pre-signed playback endpoint. The client plays this URL straight from the
+// extraction response: no extra authorization request, and every child
+// playlist / segment is signed and long-cacheable at the CDN edge.
+app.get("/api/p/:videoId/:name", async (req, res) => {
+  const targetRaw = typeof req.query.u === "string" ? req.query.u.trim() : "";
+  const exp = Number(req.query.exp);
+  const sig = typeof req.query.sig === "string" ? req.query.sig : "";
+  const referer = typeof req.query.r === "string" ? req.query.r.trim() : "";
+  const type = typeof req.query.t === "string" ? req.query.t.trim().toLowerCase() : "";
+
+  const target = parseTargetUrl(targetRaw);
+  if (!target) {
+    return res.status(400).json({ error: "Invalid playback URL" });
+  }
+  if (!Number.isFinite(exp) || exp * 1000 < Date.now()) {
+    return res.status(410).json({ error: "This playback link expired. Reopen the title." });
+  }
+  if (!verifySignature(targetRaw, exp, referer, type, sig)) {
+    return res.status(403).json({ error: "Invalid playback token" });
+  }
+
+  req.signedPlayback = {
+    videoId: req.params.videoId,
+    exp,
+    referer,
+    type,
+    target: targetRaw,
+  };
+
+  try {
+    await handleProxy(req, res);
+  } catch (error) {
+    console.error("[playback] Error:", error.code || error.message);
+    if (!res.headersSent) {
+      res.status(502).json({ error: "Playback proxy failed", details: error.message });
+    }
+  }
+});
+
 app.use("/api/proxy", (req, res, next) => {
   if (req.method !== "GET") return next();
   handleProxy(req, res).catch((error) => {
@@ -1481,22 +1821,50 @@ async function handleProxy(req, res) {
   );
 
   const targetUrl = target.toString();
-  const hint = typeof req.query.type === "string" ? req.query.type : "";
+  const hint = typeof req.query.type === "string" ? req.query.type.trim().toLowerCase() : "";
   const kind = classifyTarget(target, hint);
+  // Signed playback URLs carry the referer in the signed `r` query parameter,
+  // while legacy /api/proxy links use `referer`. Honour both.
   const refererRaw =
-    typeof req.query.referer === "string" ? req.query.referer.trim() : "";
+    typeof req.query.referer === "string" && req.query.referer.trim()
+      ? req.query.referer.trim()
+      : typeof (req.signedPlayback && req.signedPlayback.referer) === "string"
+        ? req.signedPlayback.referer.trim()
+        : "";
   const refererTarget = refererRaw ? parseTargetUrl(refererRaw) : null;
   const referer = refererTarget ? refererTarget.toString() : "";
   const refererHeaders = referer
     ? { Referer: referer, Origin: refererTarget.origin }
     : {};
 
+  // Requests that arrived through /api/p/... are pre-signed: their children are
+  // signed on the fly and the responses are cacheable at the CDN edge.
+  const signed = req.signedPlayback || null;
+  // A signed URL without `r` deliberately targets a no-referer CDN (e.g.
+  // Vidly's Prism provider rejects any Referer). Drop the generic CDN defaults
+  // for those requests instead of leaking viduki.net headers upstream.
+  const cdnHeaders = signed && !referer
+    ? (({ Referer, Origin, ...rest }) => rest)(CDN_HEADERS)
+    : CDN_HEADERS;
+  const buildChildUrl = signed
+    ? (absolute) =>
+        signedPlaybackPath(
+          signed.videoId,
+          absolute,
+          signed.exp,
+          signed.referer,
+          typeForUrl(absolute)
+        )
+    : null;
+  const playlistCache = signed ? playlistCacheControl() : "no-store";
+  const mediaCache = signed ? segmentCacheControl() : "";
+
   if (kind) {
     const manifestKey = `${kind}:${cacheKeyFor(targetUrl, referer)}`;
     const cachedManifest = manifestCacheGet(manifestKey);
     if (cachedManifest) {
       res.setHeader("Content-Type", cachedManifest.contentType);
-      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Cache-Control", playlistCache);
       return res.send(cachedManifest.value);
     }
 
@@ -1506,7 +1874,7 @@ async function handleProxy(req, res) {
       responseType: "text",
       timeout: 20000,
       headers: {
-        ...CDN_HEADERS,
+        ...cdnHeaders,
         ...refererHeaders,
         "Accept-Encoding": "identity",
       },
@@ -1518,10 +1886,11 @@ async function handleProxy(req, res) {
     });
 
     if (kind === "hls") {
-      const { rewritten, segmentUrls } = rewritePlaylist(
+      const { rewritten } = rewritePlaylist(
         String(response.data || ""),
         target,
-        referer
+        referer,
+        buildChildUrl
       );
       manifestCacheSet(
         manifestKey,
@@ -1529,16 +1898,15 @@ async function handleProxy(req, res) {
         "application/vnd.apple.mpegurl"
       );
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Cache-Control", playlistCache);
       res.send(rewritten);
-      segmentUrls.slice(0, 6).forEach((url) => prefetch(url, referer));
       return;
     }
 
     const rewritten = rewriteDashManifest(String(response.data || ""), target);
     manifestCacheSet(manifestKey, rewritten, "application/dash+xml");
     res.setHeader("Content-Type", "application/dash+xml");
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", playlistCache);
     return res.send(rewritten);
   }
 
@@ -1546,11 +1914,17 @@ async function handleProxy(req, res) {
   const isInit = !req.headers.range && isInitSegment(targetUrl);
   const cached = isInit ? initCacheGet(cacheKey) : cacheGet(cacheKey);
   if (cached) {
-    return sendMedia(req, res, cached.buffer, cached.contentType);
+    return sendMedia(
+      req,
+      res,
+      cached.buffer,
+      cached.contentType,
+      mediaCache ? { "Cache-Control": mediaCache } : {}
+    );
   }
 
   const upstreamHeaders = {
-    ...CDN_HEADERS,
+    ...cdnHeaders,
     ...refererHeaders,
     "Accept-Encoding": "identity",
   };
@@ -1560,11 +1934,15 @@ async function handleProxy(req, res) {
   }
 
   const isProgressive = /\.(mp4|m4v|webm)([?#]|$)/i.test(targetUrl);
+  // HLS segments are also streamed straight through now. Buffering a full
+  // segment in memory before forwarding added one complete segment download
+  // of latency to every request and starved adaptive players.
+  const isMediaSegment = /\.(ts|m4s|cmfv|cmfa|aac|m4a|mp3|key|vtt|srt)([?#]|$)/i.test(targetUrl);
 
-  // For progressive media (e.g. Netnaija MP4s) stream straight through with
-  // Range support instead of buffering the whole file. This keeps seeking
-  // responsive and avoids the 64MB buffering limit.
-  if (isProgressive || req.headers.range) {
+  // For progressive media (e.g. Netnaija MP4s) and HLS segments stream straight
+  // through with Range support instead of buffering the whole file. This keeps
+  // seeking responsive and avoids the 64MB buffering limit.
+  if (isProgressive || isMediaSegment || isInit || req.headers.range) {
     const response = await axios({
       method: "GET",
       url: targetUrl,
@@ -1610,8 +1988,30 @@ async function handleProxy(req, res) {
     if (response.headers["last-modified"]) {
       res.setHeader("Last-Modified", response.headers["last-modified"]);
     }
+    if (mediaCache) res.setHeader("Cache-Control", mediaCache);
 
-    return response.data.pipe(res);
+    // Stream errors after headers have been sent do not enter the outer
+    // try/catch. Pipeline the response so a dead CDN socket or a disconnected
+    // browser destroys both sides cleanly instead of leaving the player's
+    // request pending forever.
+    const upstream = response.data;
+    pipeline(upstream, res, (error) => {
+      if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") {
+        console.warn(
+          "[playback] Stream pipeline error:",
+          error.code || error.message
+        );
+      }
+      // pipeline() destroys both streams on error/abort; no extra destroy is
+      // needed here because destroying an already-destroyed response with an
+      // error can produce a second unhandled stream error.
+    });
+    res.on("close", () => {
+      if (!res.writableFinished && !upstream.destroyed) {
+        upstream.destroy();
+      }
+    });
+    return undefined;
   }
 
   const response = await axios({
@@ -1631,6 +2031,32 @@ async function handleProxy(req, res) {
   const buffer = Buffer.from(response.data || []);
   const contentType = response.headers["content-type"] || "application/octet-stream";
 
+  // Content-sniff extensionless HLS playlists. Some CDNs (e.g. vercetti.org)
+  // serve master/variant playlists from URLs with no ".m3u8" suffix, so they
+  // arrive here as kind="". Without sniffing, the proxy would stream them raw
+  // and the browser would fetch their absolute segment URLs directly, bypassing
+  // the Origin-injecting proxy -> 403 -> stuck buffering. Detect by content-type
+  // or the #EXTM3U magic and rewrite like a normal HLS playlist.
+  if (
+    !kind &&
+    (/mpegurl/i.test(contentType) || buffer.slice(0, 7).toString("utf8") === "#EXTM3U")
+  ) {
+    const manifestKey = `hls:${cacheKeyFor(targetUrl, referer)}`;
+    const cachedManifest = manifestCacheGet(manifestKey);
+    if (cachedManifest) {
+      res.setHeader("Content-Type", cachedManifest.contentType);
+      res.setHeader("Cache-Control", playlistCache);
+      return res.send(cachedManifest.value);
+    }
+    const text = buffer.toString("utf8");
+    const { rewritten } = rewritePlaylist(text, target, referer, buildChildUrl);
+    manifestCacheSet(manifestKey, rewritten, "application/vnd.apple.mpegurl");
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+    res.setHeader("Cache-Control", playlistCache);
+    res.send(rewritten);
+    return;
+  }
+
   if (response.status >= 400) {
     res.status(response.status);
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
@@ -1645,6 +2071,7 @@ async function handleProxy(req, res) {
       res.setHeader("Content-Range", response.headers["content-range"]);
     }
     res.setHeader("Content-Length", buffer.length);
+    if (mediaCache) res.setHeader("Cache-Control", mediaCache);
     return res.end(buffer);
   }
 
@@ -1656,6 +2083,7 @@ async function handleProxy(req, res) {
   return sendMedia(req, res, buffer, contentType, {
     ETag: response.headers.etag,
     "Last-Modified": response.headers["last-modified"],
+    "Cache-Control": mediaCache || undefined,
   });
 }
 
@@ -1673,14 +2101,16 @@ function isHttpUrl(value) {
   return /^https?:\/\//i.test(String(value || ""));
 }
 
-function rewritePlaylist(text, baseUrl, referer) {
+function rewritePlaylist(text, baseUrl, referer, buildUrl) {
   const segmentUrls = [];
+  const toProxy =
+    typeof buildUrl === "function" ? buildUrl : (uri) => proxyQueryUrl(uri, referer);
 
   const rewriteUri = (uri) => {
     const absolute = resolveMediaUrl(uri, baseUrl);
     if (!isHttpUrl(absolute)) return uri;
     if (!absolute.includes(".m3u8")) segmentUrls.push(absolute);
-    return proxyQueryUrl(absolute, referer);
+    return toProxy(absolute);
   };
 
   const rewritten = String(text)
@@ -2282,6 +2712,118 @@ function buildNetnaijaResult({ detailData, playData, slug, se, ep }) {
   };
 }
 
+async function resolveNetnaijaSource({ tmdb, type = "movie", season, episode, title = "", year = "" }) {
+  if (!/^\d{1,10}$/.test(String(tmdb))) {
+    const error = new Error("A numeric TMDB id is required.");
+    error.status = 400;
+    throw error;
+  }
+
+  const queryTitle = String(title || "").trim();
+  const queryYear = String(year || "").trim();
+  let meta = { title: queryTitle, year: queryYear, originalLanguage: "" };
+  try {
+    const tmdbMeta = await fetchTmdbMeta(tmdb, type);
+    meta = {
+      title: queryTitle || tmdbMeta.title,
+      year: queryYear || tmdbMeta.year,
+      originalLanguage: tmdbMeta.originalLanguage,
+    };
+  } catch (metaError) {
+    console.warn(`[netnaija] TMDB metadata lookup failed: ${metaError.message}`);
+    if (!meta.title) {
+      const error = new Error(
+        "Server List 3 could not read this title's details. Try another server list."
+      );
+      error.status = 502;
+      throw error;
+    }
+  }
+
+  console.log(
+    `[netnaija] Searching: tmdb=${tmdb} type=${type} title="${meta.title}" year=${meta.year || "-"}`
+  );
+  const items = await searchNetnaija(meta.title);
+  const match = pickNetnaijaMatch(items, {
+    title: meta.title,
+    year: meta.year,
+    mediaType: type,
+  });
+
+  if (!match) {
+    console.log(
+      `[netnaija] No confident match for "${meta.title}" (${meta.year || "?"}) among ${items.length} results`
+    );
+    const error = new Error(
+      `Server List 3 (Netnaija) doesn't have "${meta.title}"` +
+        `${meta.year ? ` (${meta.year})` : ""}. Try another server list.`
+    );
+    error.status = 404;
+    throw error;
+  }
+
+  console.log(
+    `[netnaija] Matched: "${match.title}" (${releaseYearOf(match) || "?"}) slug=${match.detailPath}`
+  );
+
+  const detailData = await fetchNetnaijaDetail(match.detailPath);
+  const subject = detailData.subject;
+  const subjectType = Number(subject.subjectType);
+  const seasons = Array.isArray(detailData.resource?.seasons)
+    ? detailData.resource.seasons
+    : [];
+
+  let se;
+  let ep;
+  if (subjectType === 1) {
+    se = 0;
+    ep = 0;
+  } else {
+    const requestedSe = Number(season);
+    const requestedEp = Number(episode);
+    const seasonNumbers = seasons.map((item) => Number(item.se));
+    se =
+      Number.isFinite(requestedSe) && seasonNumbers.includes(requestedSe)
+        ? requestedSe
+        : seasons.length
+          ? Number(seasons[0].se)
+          : 1;
+    const seasonInfo = seasons.find((item) => Number(item.se) === se);
+    const maxEp = Number(seasonInfo?.maxEp) || 0;
+    ep =
+      Number.isFinite(requestedEp) && requestedEp > 0
+        ? requestedEp
+        : 1;
+    if (maxEp > 0 && ep > maxEp) ep = maxEp;
+  }
+
+  const playData = await fetchNetnaijaPlay({
+    subjectId: subject.subjectId,
+    se,
+    ep,
+    slug: match.detailPath,
+  });
+
+  if (!netnaijaHasPlayable(playData)) {
+    console.log(
+      `[netnaija] No playable stream for "${match.title}" (slug=${match.detailPath})`
+    );
+    const error = new Error(
+      `Server List 3 found "${match.title}" on Netnaija but no playable stream is available. Try another server list.`
+    );
+    error.status = 502;
+    throw error;
+  }
+
+  return buildNetnaijaResult({
+    detailData,
+    playData,
+    slug: match.detailPath,
+    se,
+    ep,
+  });
+}
+
 app.get("/api/netnaija/extract", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const slug = netnaijaSlug(req.query.detailPath || req.query.url || req.query.slug);
@@ -2471,7 +3013,7 @@ if (require.main === module) {
       `   Media cache: up to ${MAX_CACHE_ENTRIES} objects / ${Math.round(MAX_CACHE_BYTES / (1024 * 1024))} MB`
     );
     console.log(`   Keep-alive CDN connections: enabled`);
-    console.log(`   Playlist prefetch: 6 segments ahead`);
+    console.log(`   Segment forwarding: streaming progressively`);
   });
 }
 

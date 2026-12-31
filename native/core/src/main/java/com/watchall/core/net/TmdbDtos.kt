@@ -27,6 +27,13 @@ internal data class TmdbMediaDto(
     @SerializedName("genre_ids") val genreIds: List<Int> = emptyList(),
     val popularity: Double = 0.0,
     val adult: Boolean = false,
+    @SerializedName("origin_country") val originCountry: List<String> = emptyList(),
+    @SerializedName("belongs_to_collection") val collection: TmdbCollectionDto? = null,
+)
+
+internal data class TmdbCollectionDto(
+    val id: Int = 0,
+    val name: String? = null,
 )
 
 internal data class TmdbGenreDto(
@@ -134,6 +141,16 @@ internal data class TmdbReleaseCountryDto(
 internal data class TmdbReleaseDateDto(
     val certification: String? = null,
     val type: Int = 0,
+)
+
+internal data class TmdbKeywordsDto(
+    val keywords: List<TmdbKeywordDto> = emptyList(),
+    val results: List<TmdbKeywordDto> = emptyList(),
+)
+
+internal data class TmdbKeywordDto(
+    val id: Int = 0,
+    val name: String = "",
 )
 
 internal data class TmdbContentRatingsDto(

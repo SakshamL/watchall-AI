@@ -90,24 +90,19 @@ fun SourcePickerDialog(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = if (mediaType == MediaType.TV) {
-                        "Server List 2 is for movies only. Server List 1 and Server List 3 play TV shows."
-                    } else {
-                        "Pick where WatchAll should look for this stream."
-                    },
+                    text = "Pick where WatchAll should look for this stream. Auto chooses an available server.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = WatchColors.TextMuted,
                 )
                 Spacer(Modifier.height(16.dp))
 
-                SourceList.entries.forEachIndexed { index, source ->
+                SourceList.pickerOrder.forEach { source ->
                     val enabled = source in available
                     val selected = source == initialSource && enabled
-                    val subtitle = when {
-                        !enabled -> "Movies only · not available for TV shows"
-                        source == SourceList.SERVER_ONE -> "Recommended · movies and TV shows"
-                        source == SourceList.SERVER_THREE -> "Netnaija · movies and TV shows"
-                        else -> "Alternative · movies only · can be slower"
+                    val subtitle = if (!enabled) {
+                        "Movies only · not available for TV shows"
+                    } else {
+                        source.hint
                     }
                     Surface(
                         modifier = Modifier
@@ -142,7 +137,7 @@ fun SourcePickerDialog(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "${index + 1}",
+                                    text = source.serverNumber?.toString() ?: "A",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (enabled) WatchColors.Cyan else WatchColors.TextMuted.copy(alpha = 0.6f),
                                     fontWeight = FontWeight.Bold,

@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -19,6 +20,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.watchall.core.data.PlaybackFailure
 import com.watchall.core.data.StreamResult
 import com.watchall.core.data.TrackChoice
+import com.watchall.core.net.WatchAllApi
+import com.watchall.core.prefs.PreferencesStore
 import com.watchall.core.util.DeviceProfile
 import com.watchall.core.util.DeviceTier
 import kotlinx.coroutines.CoroutineScope
@@ -63,7 +66,15 @@ class PlaybackController(context: Context) {
     private var ticker: Job? = null
 
     private val dataSourceFactory = DefaultHttpDataSource.Factory()
-        .setUserAgent("WatchAll/1.0 (Android)")
+        .setUserAgent("Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        .setDefaultRequestProperties(mapOf(
+            "Referer" to "https://watchall-app.vercel.app/",
+            "Accept" to "*/*",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Sec-Fetch-Dest" to "video",
+            "Sec-Fetch-Mode" to "no-cors",
+            "Sec-Fetch-Site" to "cross-site",
+        ))
         .setConnectTimeoutMs(20_000)
         .setReadTimeoutMs(30_000)
         .setAllowCrossProtocolRedirects(true)
@@ -127,8 +138,32 @@ class PlaybackController(context: Context) {
     var onVariantRequested: ((Int) -> Unit)? = null
     private var currentStream: StreamResult? = null
     private var currentTitle: String = ""
-    private var upgradeJob: Job? = null
     private var manualQuality: Boolean = false
+
+    /**
+     * Backend origin used for the automatic proxy retry. Streams play directly
+     * whenever the CDN allows it, because going through the server adds a hop
+     * that can starve the player and show up as endless buffering. If a CDN
+     * rejects a direct request, we retry the same stream through the proxy.
+     */
+    private val apiBaseUrl: String by lazy {
+        runCatching { WatchAllApi(PreferencesStore(appContext)).baseUrl() }.getOrDefault("")
+    }
+    private var proxyFallbackTried: Boolean = false
+
+    // Silent-stall watchdog. Exo's HTTP read timeout handles dead sockets, but a
+    // paused/buffering media source can occasionally make no progress without
+    // surfacing Player.ERROR. These fields drive a position-based recovery.
+    private var lastProgressPositionMs: Long = -1L
+    private var lastProgressAtMs: Long = 0L
+    private var stallSinceMs: Long = 0L
+    private var lastStallRecoveryAtMs: Long = 0L
+    private var stallRecoveryCount: Int = 0
+    private var healthySinceMs: Long = 0L
+
+    private val stallTimeoutMs: Long = 45_000L
+    private val stallRecoveryThrottleMs: Long = 20_000L
+    private val stallHealthyResetMs: Long = 60_000L
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -158,6 +193,9 @@ class PlaybackController(context: Context) {
                 "Playback error ${error.errorCodeName} (${error.errorCode}) url=${currentStream?.activeVariant?.originalUrl}",
                 error,
             )
+            // A direct CDN request can be refused or throttled; the backend
+            // proxy speaks the right headers, so retry there before failing.
+            if (tryProxyFallback(error)) return
             _snapshot.update {
                 it.copy(
                     isBuffering = false,
@@ -195,9 +233,10 @@ class PlaybackController(context: Context) {
         currentStream = stream
         currentTitle = title
         manualQuality = false
-        upgradeJob?.cancel()
         audioTargets.clear()
         textTargets.clear()
+        proxyFallbackTried = false
+        resetStallWatch(startPositionMs)
         _snapshot.update { it.copy(failure = null) }
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -207,7 +246,7 @@ class PlaybackController(context: Context) {
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setMaxVideoSize(1920, 720)
+            .setMaxVideoSize(4096, autoMaxHeight())
         if (deviceSupportsHevc()) {
             builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264)
         } else {
@@ -215,9 +254,50 @@ class PlaybackController(context: Context) {
         }
         exoPlayer.trackSelectionParameters = builder.build()
 
+        startPlayback(stream.activeVariant.playbackUrl, startPositionMs)
+    }
+
+    /**
+     * Builds and prepares a media item for [uri] using the currently loaded
+     * stream (captions and mime type come from its active variant).
+     */
+    private fun startPlayback(uri: String, startPositionMs: Long, refererOverride: String? = null) {
+        val stream = currentStream ?: return
         val active = stream.activeVariant
+        // No-referer CDNs (e.g. Vidly/Prism) return 429 when any Referer is sent,
+        // so only add Referer/Origin for streams that actually need them.
+        val noReferer = active.noReferer
+        val referer = if (noReferer) "" else {
+            refererOverride?.takeIf { it.isNotBlank() }
+                ?: stream.referer.takeIf { it.isNotBlank() }
+                ?: "https://watchall-app.vercel.app/"
+        }
+        val refererOrigin = if (referer.isBlank()) "" else runCatching {
+            val uri = java.net.URI(referer)
+            if (uri.scheme != null && uri.authority != null) "${uri.scheme}://${uri.authority}" else ""
+        }.getOrDefault("")
+        val requestHeaders = mutableMapOf(
+            "Accept" to "*/*",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Sec-Fetch-Dest" to "video",
+            "Sec-Fetch-Mode" to "no-cors",
+            "Sec-Fetch-Site" to "cross-site",
+        )
+        if (referer.isNotBlank()) requestHeaders["Referer"] = referer
+        if (refererOrigin.isNotBlank()) requestHeaders["Origin"] = refererOrigin
+        // Per-stream Referer/Origin: some CDNs (e.g. Vidly, playdrive.vip,
+        // gothamnet.vip) reject requests whose Referer is not their own origin.
+        mediaSourceFactory.setDataSourceFactory(
+            DefaultHttpDataSource.Factory()
+                .setUserAgent("Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                .setDefaultRequestProperties(requestHeaders)
+                .setConnectTimeoutMs(20_000)
+                .setReadTimeoutMs(30_000)
+                .setAllowCrossProtocolRedirects(true)
+        )
+
         val mediaBuilder = MediaItem.Builder()
-            .setUri(active.playbackUrl)
+            .setUri(uri)
             .setMimeType(active.type.mimeType())
 
         // Attach every caption track the server found so the subtitles menu
@@ -243,21 +323,166 @@ class PlaybackController(context: Context) {
         val item = mediaBuilder
             .setMediaMetadata(
                 androidx.media3.common.MediaMetadata.Builder()
-                    .setTitle(title)
+                    .setTitle(currentTitle)
                     .build(),
             )
             .build()
 
-        val paramsBuilder = builder
         if (subtitles.isNotEmpty()) {
-            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .build()
         }
-        exoPlayer.trackSelectionParameters = paramsBuilder.build()
         exoPlayer.setMediaItem(item, startPositionMs.coerceAtLeast(0L))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
 
-        scheduleQualityUpgrade(startPositionMs)
+    /**
+     * Retries the active stream through the backend proxy when a direct CDN
+     * request fails. Returns true when a retry was started, so the error is not
+     * surfaced to the user.
+     */
+    private fun proxyFallbackUrl(stream: StreamResult, attempted: String): String? {
+        if (attempted.isBlank() || attempted.contains("/api/proxy?")) return null
+        // Already playing through the pre-signed backend URL: nothing left to try.
+        if (attempted.contains("/api/p/")) return null
+        val base = apiBaseUrl.trimEnd('/')
+        if (base.isBlank()) return null
+
+        // The extraction response already contains a four-hour signed URL, so the
+        // fallback is instant: no second authorization request is needed.
+        val signed = stream.activeVariant.manifestUrl
+            .takeIf { it.startsWith("http") && it.contains("/api/p/") }
+        if (signed != null) return signed
+
+        val type = stream.activeVariant.type.ifBlank { "mp4" }
+        val refParam = stream.referer.takeIf { it.isNotBlank() }
+            ?.let { "&referer=${java.net.URLEncoder.encode(it, "UTF-8")}" } ?: ""
+        return "$base/api/proxy?url=${java.net.URLEncoder.encode(attempted, "UTF-8")}&type=$type$refParam"
+    }
+
+    private fun tryProxyFallback(error: PlaybackException): Boolean {
+        if (proxyFallbackTried) return false
+        val stream = currentStream ?: return false
+        val attempted = stream.activeVariant.playbackUrl
+
+        val name = error.errorCodeName.uppercase()
+        val retryable = name.contains("IO") || name.contains("NETWORK") ||
+            name.contains("TIMEOUT") || name.contains("UNSUPPORTED") ||
+            name.contains("PARSING") || name.contains("SOURCE")
+        if (!retryable) return false
+
+        val proxied = proxyFallbackUrl(stream, attempted) ?: return false
+        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        proxyFallbackTried = true
+        Log.w(tag, "Direct playback failed (${error.errorCodeName}); retrying via proxy")
+        _snapshot.update { it.copy(isBuffering = true, failure = null) }
+        startPlayback(proxied, position)
+        resetStallWatch(position)
+        return true
+    }
+
+    private fun restartCurrentPlayback(positionMs: Long) {
+        val uri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
+            ?: currentStream?.activeVariant?.playbackUrl
+            ?: return
+        Log.w(tag, "Restarting stalled playback at ${positionMs}ms")
+        _snapshot.update { it.copy(isBuffering = true, failure = null) }
+        startPlayback(uri, positionMs)
+        resetStallWatch(positionMs)
+    }
+
+    private fun resetStallWatch(positionMs: Long = exoPlayer.currentPosition.coerceAtLeast(0L)) {
+        val now = SystemClock.elapsedRealtime()
+        lastProgressPositionMs = positionMs
+        lastProgressAtMs = now
+        stallSinceMs = 0L
+        lastStallRecoveryAtMs = 0L
+        stallRecoveryCount = 0
+        healthySinceMs = 0L
+    }
+
+    private fun checkStall(positionMs: Long, playbackState: Int) {
+        if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+            resetStallWatch(positionMs)
+            return
+        }
+        if (!exoPlayer.playWhenReady) {
+            resetStallWatch(positionMs)
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (lastProgressPositionMs < 0L) {
+            lastProgressPositionMs = positionMs
+            lastProgressAtMs = now
+            return
+        }
+
+        val advanced = positionMs - lastProgressPositionMs > 120L
+        if (advanced) {
+            lastProgressPositionMs = positionMs
+            lastProgressAtMs = now
+            stallSinceMs = 0L
+            if (healthySinceMs == 0L) {
+                healthySinceMs = now
+            } else if (
+                stallRecoveryCount > 0 &&
+                now - healthySinceMs > stallHealthyResetMs
+            ) {
+                stallRecoveryCount = 0
+                lastStallRecoveryAtMs = 0L
+                healthySinceMs = now
+            }
+            return
+        }
+
+        if (stallSinceMs == 0L) stallSinceMs = lastProgressAtMs
+        if (now - stallSinceMs < stallTimeoutMs) return
+        if (now - lastStallRecoveryAtMs < stallRecoveryThrottleMs) return
+
+        lastStallRecoveryAtMs = now
+        stallSinceMs = now
+        stallRecoveryCount += 1
+        val attempt = stallRecoveryCount
+        val position = positionMs.coerceAtLeast(0L)
+
+        Log.w(tag, "Silent playback stall detected; recovery attempt $attempt at ${position}ms")
+
+        when (attempt) {
+            1 -> {
+                val stream = currentStream
+                val attempted = stream?.activeVariant?.playbackUrl.orEmpty()
+                val proxied = stream?.let { proxyFallbackUrl(it, attempted) }
+                if (!proxyFallbackTried && proxied != null) {
+                    proxyFallbackTried = true
+                    _snapshot.update { it.copy(isBuffering = true, failure = null) }
+                    startPlayback(proxied, position)
+                    resetStallWatch(position)
+                } else {
+                    restartCurrentPlayback(position)
+                }
+            }
+
+            2 -> restartCurrentPlayback(position)
+
+            else -> {
+                stallRecoveryCount = 0
+                runCatching { exoPlayer.pause() }
+                _snapshot.update {
+                    it.copy(
+                        isBuffering = false,
+                        isPlaying = false,
+                        failure = PlaybackFailure(
+                            title = "Playback interrupted",
+                            message = "The stream stopped responding. Try again or choose another server.",
+                            code = "STALL_TIMEOUT",
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun play() {
@@ -313,9 +538,7 @@ class PlaybackController(context: Context) {
         val builder = exoPlayer.trackSelectionParameters.buildUpon()
         if (height == null) {
             builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-            builder.setMaxVideoSize(1920, autoMaxHeight())
-            upgradeJob?.cancel()
-            scheduleQualityUpgrade(exoPlayer.currentPosition)
+            builder.setMaxVideoSize(4096, autoMaxHeight())
         } else {
             val tracks = exoPlayer.currentTracks
             var override: TrackSelectionOverride? = null
@@ -368,7 +591,6 @@ class PlaybackController(context: Context) {
     fun currentPositionMs(): Long = exoPlayer.currentPosition
 
     fun release() {
-        upgradeJob?.cancel()
         ticker?.cancel()
         scope.cancel()
         exoPlayer.removeListener(listener)
@@ -411,6 +633,7 @@ class PlaybackController(context: Context) {
                 activeVideoHeight = exoPlayer.videoFormat?.height,
             )
         }
+        checkStall(position, exoPlayer.playbackState)
     }
 
     private fun updateTracks() {
@@ -495,24 +718,19 @@ private fun deviceSupportsHevc(): Boolean {
     }
 
     /**
-     * Highest resolution the "Auto" setting may pick. Low-tier devices stop at
-     * 720p: 1080p decode on those boxes costs more than the extra detail is
-     * worth and is a common cause of dropped frames.
+     * Highest resolution the "Auto" setting may pick. Only genuinely low-tier
+     * devices keep the 720p safety cap; capable phones, tablets and TVs follow
+     * their display size, allowing 1440p/4K where the screen and stream support
+     * it. No delayed 720p -> 1080p upgrade is needed anymore.
      */
-    private fun autoMaxHeight(): Int =
-        if (tier == DeviceTier.LOW) 720 else 1080
-
-    private fun scheduleQualityUpgrade(startPositionMs: Long) {
-        upgradeJob?.cancel()
-        if (tier == DeviceTier.LOW) return
-        upgradeJob = scope.launch {
-            delay(10_000)
-            if (manualQuality) return@launch
-            if (_snapshot.value.failure != null) return@launch
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .setMaxVideoSize(1920, autoMaxHeight())
-                .build()
-            updateTracks()
+    private fun autoMaxHeight(): Int {
+        if (tier == DeviceTier.LOW) return 720
+        val metrics = appContext.resources.displayMetrics
+        val shortSide = minOf(metrics.widthPixels, metrics.heightPixels)
+        return when {
+            shortSide >= 2000 -> 2160
+            shortSide >= 1300 -> 1440
+            else -> 1080
         }
     }
 

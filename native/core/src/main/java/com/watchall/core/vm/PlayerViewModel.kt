@@ -3,6 +3,7 @@ package com.watchall.core.vm
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.watchall.core.data.MediaType
+import com.watchall.core.data.NextEpisode
 import com.watchall.core.data.PlaybackFailure
 import com.watchall.core.data.PlayerRequest
 import com.watchall.core.data.ResumeEntry
@@ -20,6 +21,13 @@ import kotlinx.coroutines.launch
 
 /** Playback at or past this fraction of the runtime counts as finished. */
 private const val WATCHED_THRESHOLD = 0.90f
+
+/**
+ * Canonical Auto/fallback order. The native player walks these parent sources
+ * itself so it matches the web player even when the backend's shorter auto
+ * chain omits Viduki/Vidnest.
+ */
+private val AUTO_CHAIN = SourceList.autoOrder.map { it.apiId }
 
 data class SourceFailure(
     val title: String,
@@ -50,9 +58,14 @@ data class PlayerUiState(
     val playbackFailure: PlaybackFailure? = null,
     val failedLists: Set<SourceList> = emptySet(),
     val activeServer: String? = null,
+    /** Canonical parent source currently playing; drives the Playing/Other UI grouping. */
+    val activeSource: SourceList? = null,
+    /** Human-readable generic name of the source that is actually playing. */
+    val activeSourceName: String? = null,
     val switchingServer: String? = null,
     val notice: PlayerNotice? = null,
     val startPositionMs: Long = 0L,
+    val nextEpisode: NextEpisode? = null,
     /**
      * Bumped every time a stream finishes loading. The player screen keys its
      * "load this stream" effect on it, so retrying a title that resolves to the
@@ -82,6 +95,14 @@ class PlayerViewModel(
     private var rememberedPositionMs: Long = initialResume?.positionMs ?: 0L
     private var autoFallbackUsed = false
     private var extractionJob: Job? = null
+    /** Sources the auto chain already failed on during this playback session. */
+    private val autoExcluded = mutableSetOf<String>()
+    private var autoResolvedSource: String? = null
+    private var progressJob: Job? = null
+    private var resumeFallbackActive = request.resumeFallback && initialSource != SourceList.AUTO
+    private val resumeTriedSources = linkedSetOf<SourceList>().apply {
+        if (request.resumeFallback && initialSource != SourceList.AUTO) add(initialSource)
+    }
 
     private val _state = MutableStateFlow(
         PlayerUiState(
@@ -94,7 +115,46 @@ class PlayerViewModel(
 
     init {
         loadServers()
+        loadNextEpisode()
         extractCurrent()
+    }
+
+    private fun loadNextEpisode() {
+        if (request.mediaType != MediaType.TV) return
+        val season = request.seasonNumber ?: 1
+        val episode = request.episodeNumber ?: 1
+        viewModelScope.launch {
+            val details = runCatching { repository.details(request.mediaId, MediaType.TV) }.getOrNull()
+                ?: return@launch
+            val currentSeason = details.seasons.firstOrNull { it.seasonNumber == season }
+            val next = if (currentSeason != null && episode < currentSeason.episodeCount) {
+                NextEpisode(season, episode + 1)
+            } else {
+                details.seasons
+                    .filter { it.seasonNumber > season && it.episodeCount > 0 }
+                    .minByOrNull { it.seasonNumber }
+                    ?.let { nextSeason ->
+                        NextEpisode(nextSeason.seasonNumber, 1)
+                    }
+            }
+            if (next != null) {
+                _state.value = _state.value.copy(nextEpisode = next)
+            }
+        }
+    }
+
+    fun nextEpisodeRequest(): PlayerRequest? {
+        val next = _state.value.nextEpisode ?: return null
+        val source = _state.value.activeSource
+            ?: request.initialSource.takeUnless { it == SourceList.AUTO }
+            ?: SourceList.AUTO
+        return request.copy(
+            seasonNumber = next.seasonNumber,
+            episodeNumber = next.episodeNumber,
+            episodeTitle = next.title ?: "Episode ${next.episodeNumber}",
+            initialSource = source,
+            resumeFallback = false,
+        )
     }
 
     fun rememberPosition(positionMs: Long) {
@@ -118,11 +178,16 @@ class PlayerViewModel(
 
     fun retrySource() {
         autoFallbackUsed = false
+        autoExcluded.clear()
+        autoResolvedSource = null
+        resumeTriedSources.clear()
+        resumeTriedSources.add(state.value.sourceList)
         extractCurrent()
     }
 
     fun retryPlayback() {
         state.value.playbackFailure ?: return
+        autoExcluded.clear()
         _state.value = _state.value.copy(playbackFailure = null)
         extractCurrent()
     }
@@ -147,7 +212,25 @@ class PlayerViewModel(
         if (next !in availableSources || next == state.value.sourceList) return
         requestedServer = null
         autoFallbackUsed = false
+        autoExcluded.clear()
+        autoResolvedSource = null
+        resumeFallbackActive = false
+        resumeTriedSources.clear()
         extractCurrent(next)
+    }
+
+    private fun nextResumeSource(failed: SourceList?): SourceList? {
+        if (!resumeFallbackActive) return null
+        failed?.let { resumeTriedSources.add(it) }
+        val next = SourceList.autoOrder.firstOrNull { candidate ->
+            candidate in availableSources && candidate !in resumeTriedSources
+        }
+        if (next == null) {
+            resumeFallbackActive = false
+        } else {
+            resumeTriedSources.add(next)
+        }
+        return next
     }
 
     fun tryOtherSource() {
@@ -155,28 +238,10 @@ class PlayerViewModel(
     }
 
     fun selectServer(name: String) {
-        val current = state.value
         if (name.isBlank()) return
-        if (name.equals("Vidnest", ignoreCase = true)) {
-            switchList(SourceList.SERVER_TWO)
-            return
-        }
-        if (name.equals("Netnaija", ignoreCase = true) || name.equals("VidSrc", ignoreCase = true)) {
-            switchList(SourceList.SERVER_THREE)
-            return
-        }
-        if (name == current.activeServer && !current.loading) {
-            _state.value = current.copy(
-                notice = PlayerNotice(text = "Already playing from ${UiText.sourceName(name)}."),
-            )
-            return
-        }
-        requestedServer = name
-        autoFallbackUsed = false
-        if (current.sourceList == SourceList.SERVER_TWO) {
-            extractCurrent(SourceList.SERVER_ONE)
-        } else {
-            extractCurrent(SourceList.SERVER_ONE)
+        val mapped = SourceList.fromApi(name)
+        if (mapped != SourceList.AUTO) {
+            switchList(mapped)
         }
     }
 
@@ -205,42 +270,61 @@ class PlayerViewModel(
             return
         }
 
-        val candidate = if (
-            current.sourceList == SourceList.SERVER_ONE &&
-            !autoFallbackUsed &&
-            current.servers.isNotEmpty() &&
-            current.activeServer == null
-        ) {
-            val names = current.servers.map { it.name }
-            val active = current.activeServer
-            val activeIndex = if (active == null) -1 else names.indexOf(active)
-            val nextName = if (activeIndex >= 0) {
-                names.getOrNull((activeIndex + 1) % names.size)
-            } else {
-                names.firstOrNull()
+        if (current.sourceList != SourceList.AUTO) {
+            val resumeNext = nextResumeSource(current.sourceList)
+            if (resumeNext != null) {
+                _state.value = current.copy(
+                    playbackFailure = null,
+                    switchingServer = null,
+                    notice = PlayerNotice(
+                        text = "${failure.title}. Trying ${resumeNext.displayName}…",
+                        tone = NoticeTone.ERROR,
+                    ),
+                )
+                extractCurrent(
+                    resumeNext,
+                    notice = PlayerNotice(
+                        text = "${failure.title}. Trying ${resumeNext.displayName}…",
+                        tone = NoticeTone.ERROR,
+                    ),
+                )
+                return
             }
-            nextName?.takeIf { it != active }
-        } else {
-            null
         }
 
-        if (candidate != null) {
-            autoFallbackUsed = true
-            requestedServer = candidate
-            _state.value = current.copy(
-                notice = PlayerNotice(
-                    text = "${failure.title}. Trying ${UiText.sourceName(serverLabel(candidate))}…",
-                    tone = NoticeTone.ERROR,
-                ),
-            )
-            extractCurrent(SourceList.SERVER_ONE)
-            return
+        if (current.sourceList == SourceList.AUTO) {
+            // Web parity: a codec/network failure in auto mode excludes the
+            // source that just failed and runs the chain again. The user only
+            // sees an error after every source has been tried.
+            val resolved = (autoResolvedSource ?: stream?.resolvedSource)
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it.isNotBlank() && it != "auto" }
+            val newlyExcluded = resolved != null && autoExcluded.add(resolved)
+            val remaining = AUTO_CHAIN.filter { it !in autoExcluded }
+            if (newlyExcluded && remaining.isNotEmpty()) {
+                _state.value = current.copy(
+                    playbackFailure = null,
+                    switchingServer = null,
+                )
+                extractCurrent(
+                    SourceList.AUTO,
+                    notice = PlayerNotice(
+                        text = "${failure.title}. Trying next server…",
+                        tone = NoticeTone.ERROR,
+                    ),
+                )
+                return
+            }
         }
 
         _state.value = current.copy(
             playbackFailure = failure,
             failedLists = current.failedLists + current.sourceList,
             loading = false,
+            activeServer = null,
+            activeSource = null,
+            activeSourceName = null,
             switchingServer = null,
         )
     }
@@ -252,6 +336,16 @@ class PlayerViewModel(
     fun saveProgress(positionMs: Long, durationMs: Long) {
         if (positionMs <= 0L) return
         rememberPosition(positionMs)
+        val current = _state.value
+        val activeSource = current.activeSource
+            ?: current.stream?.let { stream ->
+                if (stream.source == SourceList.AUTO) {
+                    SourceList.fromApi(stream.resolvedSource).takeUnless { it == SourceList.AUTO }
+                } else {
+                    stream.source
+                }
+            }
+            ?: current.sourceList.takeUnless { it == SourceList.AUTO }
         val entry = ResumeEntry(
             mediaKey = request.mediaKey,
             title = request.title,
@@ -266,6 +360,7 @@ class PlayerViewModel(
             episodeTitle = request.episodeTitle,
             positionMs = positionMs,
             durationMs = durationMs,
+            sourceApiId = activeSource?.apiId,
         )
         repository.saveProgress(entry)
         val finished = durationMs > 0L && positionMs.toFloat() / durationMs >= WATCHED_THRESHOLD
@@ -286,15 +381,66 @@ class PlayerViewModel(
 
     private fun loadingMessage(source: SourceList, server: String?): String {
         return when {
-            source == SourceList.SERVER_TWO -> "Trying Server List 2…"
-            source == SourceList.SERVER_THREE -> "Matching this title on Netnaija…"
-            !server.isNullOrBlank() -> "Opening ${UiText.sourceName(serverLabel(server))}…"
+            source == SourceList.AUTO -> {
+                val next = AUTO_CHAIN.firstOrNull { it !in autoExcluded }
+                if (next != null) {
+                    "Checking ${UiText.sourceName(next)}…"
+                } else {
+                    "Finding your stream…"
+                }
+            }
+            source == SourceList.SERVER_THREE -> "Matching this title…"
+            !server.isNullOrBlank() -> "Opening ${UiText.sourceName(server)}…"
             else -> "Finding your stream…"
         }
     }
 
-    private fun extractCurrent(nextSource: SourceList = state.value.sourceList) {
+    /**
+     * Generic label shown in the player chrome. Internal provider/sub-server
+     * names are intentionally never appended.
+     */
+    private fun activeSourceLabel(source: SourceList, stream: StreamResult): String {
+        val resolved = if (source == SourceList.AUTO) {
+            stream.resolvedSource.takeIf { it.isNotBlank() && it != "auto" }
+        } else {
+            source.apiId
+        }
+        return UiText.sourceName(resolved ?: source.apiId)
+    }
+
+    private fun resolveActiveSource(requested: SourceList, stream: StreamResult): SourceList {
+        if (requested != SourceList.AUTO) return requested
+        return SourceList.fromApi(stream.resolvedSource)
+            .takeIf { it != SourceList.AUTO }
+            ?: requested
+    }
+
+    private fun startAutoProgress() {
+        progressJob?.cancel()
+        progressJob = viewModelScope.launch {
+            var step = 0
+            while (true) {
+                val names = AUTO_CHAIN.filter { it !in autoExcluded }
+                if (names.isEmpty()) break
+                val name = names[step % names.size]
+                _state.value = _state.value.copy(loadingMessage = "Checking ${UiText.sourceName(name)}…")
+                step += 1
+                kotlinx.coroutines.delay(1_500)
+            }
+        }
+    }
+
+    private fun stopAutoProgress() {
+        progressJob?.cancel()
+        progressJob = null
+    }
+
+    private fun extractCurrent(
+        nextSource: SourceList = state.value.sourceList,
+        notice: PlayerNotice? = null,
+    ) {
         extractionJob?.cancel()
+        stopAutoProgress()
         val current = _state.value
         val server = requestedServer
         val startAt = rememberedPositionMs
@@ -307,26 +453,60 @@ class PlayerViewModel(
             playbackFailure = null,
             switchingServer = server,
             activeServer = null,
+            activeSourceName = null,
             startPositionMs = startAt,
-            notice = null,
+            notice = notice,
         )
+        if (nextSource == SourceList.AUTO) startAutoProgress()
 
         extractionJob = viewModelScope.launch {
             try {
-                val stream = repository.extract(
-                    mediaId = request.mediaId,
-                    mediaType = request.mediaType,
-                    source = nextSource,
-                    language = request.originalLanguage,
-                    server = server,
-                    seasonNumber = request.seasonNumber,
-                    episodeNumber = request.episodeNumber,
-                )
-                val active = when {
-                    nextSource == SourceList.SERVER_TWO -> "Vidnest"
-                    nextSource == SourceList.SERVER_THREE -> "Netnaija"
-                    !stream.server.isNullOrBlank() -> stream.server
-                    else -> server
+                val successful: Pair<SourceList, StreamResult> = if (nextSource == SourceList.AUTO) {
+                    // Walk the same canonical parent order as web instead of
+                    // relying on the backend's shorter auto provider chain.
+                    val order = SourceList.autoOrder.filter { candidate ->
+                        candidate in availableSources && candidate.apiId !in autoExcluded
+                    }
+                    var lastError: Exception? = null
+                    var result: Pair<SourceList, StreamResult>? = null
+                    for (candidate in order) {
+                        try {
+                            val candidateStream = repository.extract(
+                                mediaId = request.mediaId,
+                                mediaType = request.mediaType,
+                                source = candidate,
+                                language = request.originalLanguage,
+                                seasonNumber = request.seasonNumber,
+                                episodeNumber = request.episodeNumber,
+                            )
+                            result = candidate to candidateStream
+                            break
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            lastError = error
+                        }
+                    }
+                    result ?: throw (lastError ?: IllegalStateException("No server could find a playable stream."))
+                } else {
+                    nextSource to repository.extract(
+                        mediaId = request.mediaId,
+                        mediaType = request.mediaType,
+                        source = nextSource,
+                        language = request.originalLanguage,
+                        server = server,
+                        seasonNumber = request.seasonNumber,
+                        episodeNumber = request.episodeNumber,
+                    )
+                }
+
+                val stream = successful.second
+                val effectiveSource = successful.first
+                stopAutoProgress()
+                if (nextSource == SourceList.AUTO) {
+                    // Remember the concrete parent that answered so a decode
+                    // failure can exclude it from the next Auto pass.
+                    autoResolvedSource = effectiveSource.apiId
                 }
                 requestedServer = server
                 _state.value = _state.value.copy(
@@ -335,7 +515,9 @@ class PlayerViewModel(
                     sourceError = null,
                     playbackFailure = null,
                     failedLists = _state.value.failedLists - nextSource,
-                    activeServer = active,
+                    activeServer = effectiveSource.apiId,
+                    activeSource = effectiveSource,
+                    activeSourceName = activeSourceLabel(effectiveSource, stream),
                     switchingServer = null,
                     loadingMessage = "",
                     startPositionMs = rememberedPositionMs,
@@ -344,16 +526,38 @@ class PlayerViewModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                stopAutoProgress()
+
+                // Continue Watching / deep-linked resume launches first try the
+                // remembered server, then walk the canonical fallback order.
+                val fallback = if (nextSource != SourceList.AUTO) {
+                    nextResumeSource(nextSource)
+                } else {
+                    null
+                }
+                if (fallback != null) {
+                    extractCurrent(
+                        fallback,
+                        notice = PlayerNotice(
+                            text = "That server is unavailable. Trying ${fallback.displayName}…",
+                            tone = NoticeTone.ERROR,
+                        ),
+                    )
+                    return@launch
+                }
+
                 _state.value = _state.value.copy(
                     loading = false,
                     stream = null,
                     sourceError = SourceFailure(
-                        title = "Unable to start playback",
+                        title = if (nextSource == SourceList.AUTO) "No playable stream found" else "Unable to start playback",
                         message = UiText.friendlyError(error),
                     ),
                     playbackFailure = null,
                     failedLists = _state.value.failedLists + nextSource,
                     activeServer = null,
+                    activeSource = null,
+                    activeSourceName = null,
                     switchingServer = null,
                 )
             }

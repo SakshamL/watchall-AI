@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import WatchPlayer from "../Components/Player/WatchPlayer";
 import {
+  AUTO_SERVER_ORDER,
+  PLAYER_SERVERS,
   buildStreamCandidates,
+  lookupSourceId,
   readStore,
   resumeKey,
+  sanitizeServerText,
   serverDisplayName,
+  sourceAliasFor,
+  sourceIdFromValue,
 } from "../Components/Player/playerUtils";
 import {
   consumePrefetchedStream,
@@ -15,6 +21,21 @@ import { movieAPI } from "../Services/api";
 
 const imageUrl = (path, size) =>
   path ? `https://image.tmdb.org/t/p/${size}${path}` : "";
+
+const SOURCE_TIMEOUTS = {
+  vidly: 30000,
+  vidrock: 18000,
+  movy: 18000,
+  viduki: 45000,
+  vidnest: 35000,
+  netmirror: 15000,
+  netnaija: 20000,
+  khdhub: 25000,
+  hdhub4u: 25000,
+  vixsrc: 20000,
+};
+
+const sourceTimeoutMs = (source) => SOURCE_TIMEOUTS[source] || 15000;
 
 const buildMetadata = (details) => {
   if (!details) return null;
@@ -42,24 +63,114 @@ const buildMetadata = (details) => {
 };
 
 const extractionMessage = (data, fallback) =>
-  (data && typeof data.error === "string" && data.error) || fallback;
+  sanitizeServerText(
+    (data && typeof data.error === "string" && data.error) || fallback
+  );
 
-const sourceForData = (data, { sourceId, server = null, forceProxy = false }) => ({
-  streamUrl: data.streamUrl,
-  type: data.type,
-  server: data.server || server || null,
-  referer: data.referer || "",
-  forceProxy:
-    !!data.forceProxy ||
-    forceProxy ||
-    sourceId === "vidnest" ||
-    sourceId === "netnaija",
-  candidates: buildStreamCandidates(data),
-  streams: Array.isArray(data.streams) ? data.streams : [],
-  captions: Array.isArray(data.captions) ? data.captions : [],
-  captionsUrl: data.captionsUrl || "",
-  preferDash: data.type === "dash",
-});
+// The server answers every extraction with a ready-to-play signed URL
+// (`manifestUrl`). It is valid for four hours, so playback never needs a second
+// authorization request. When the CDN needs our backend (CORS/referer gates)
+// the signed URL is the primary source; otherwise the CDN is played directly
+// for speed and the signed URL rides along as an instant fallback.
+const signedManifest = (data) =>
+  data && typeof data.manifestUrl === "string" && data.manifestUrl.startsWith("/api/")
+    ? data.manifestUrl
+    : "";
+
+const signedEntry = (item) =>
+  item &&
+  typeof item.manifestUrl === "string" &&
+  item.manifestUrl.startsWith("/api/")
+    ? item.manifestUrl
+    : "";
+
+const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
+  const signed = signedManifest(data);
+  const needsProxy = !!data.forceProxy || forceProxy;
+  const raw = [
+    ...(Array.isArray(data.candidates) ? data.candidates : []),
+    ...(Array.isArray(data.streams) ? data.streams : []),
+  ].filter((item) => item && typeof item === "object" && item.url);
+
+  const candidates = [];
+  const push = (url, extra = {}) => {
+    if (typeof url !== "string" || !url) return;
+    if (candidates.some((item) => item.url === url)) return;
+    candidates.push({
+      url,
+      type: extra.type || data.type,
+      quality: Number(extra.quality || extra.height) || 0,
+      codec: extra.codec || "",
+      label: extra.label || "",
+      verified: extra.verified !== false,
+      forceProxy: !!extra.forceProxy,
+      referer: extra.forceProxy ? data.referer || "" : "",
+    });
+  };
+  // Try a CDN URL directly first, then immediately fall back to its signed
+  // proxy URL. Keeping the proxy fallback right next to its own candidate
+  // avoids walking through lower-priority servers when a CDN rejects the
+  // browser's Referer header (for example Vidly's Prism MP4s answer 429 with a
+  // Referer but 206 without one, so the proxy is what makes them play).
+  const pushDirectWithFallback = (url, extra, signedFallback) => {
+    push(url, extra);
+    if (signedFallback) {
+      push(signedFallback, { ...extra, forceProxy: false });
+    }
+  };
+
+  // Primary source: signed manifest when the backend is required, direct CDN
+  // otherwise (fastest path, still a single request from click to first byte).
+  if (needsProxy) {
+    push(signed || data.streamUrl, { verified: true });
+  } else {
+    pushDirectWithFallback(data.streamUrl, { verified: true }, signed);
+  }
+
+  raw.forEach((item) => {
+    const itemSigned = signedEntry(item);
+    const itemMeta = {
+      type: item.type || data.type,
+      quality: item.quality || item.height,
+      codec: item.codec,
+      label: item.label,
+      verified: item.verified,
+      forceProxy: needsProxy && !itemSigned,
+    };
+    if (needsProxy) {
+      push(itemSigned || item.url, itemMeta);
+    } else {
+      pushDirectWithFallback(item.url, itemMeta, itemSigned);
+    }
+  });
+
+  if (signed && needsProxy) push(signed, { verified: true });
+
+  if (!candidates.length) {
+    buildStreamCandidates(data).forEach((item) => push(item.url, item));
+  }
+
+  return {
+    streamUrl: candidates[0]?.url || data.streamUrl,
+    type: data.type,
+    server: data.server || server || null,
+    referer: needsProxy && signed ? "" : data.referer || "",
+    forceProxy: needsProxy && !signed,
+    candidates,
+    // Keep the quality list aligned with the candidate URLs the engine plays.
+    // When the backend proxy is in use those candidates are pre-signed paths,
+    // so map each quality stream to its signed manifestUrl as well.
+    streams: (Array.isArray(data.streams) ? data.streams : []).map((item) => {
+      const itemSigned = signedEntry(item);
+      return needsProxy && itemSigned
+        ? { ...item, url: itemSigned, originalUrl: item.url }
+        : item;
+    }),
+    captions: Array.isArray(data.captions) ? data.captions : [],
+    captionsUrl: data.captionsUrl || "",
+    preferDash: data.type === "dash" || !!data.preferDash,
+  };
+};
 
 const VideoPlayer = ({ mediaType = "movie" }) => {
   const { id } = useParams();
@@ -78,17 +189,13 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
   // Each episode keeps its own resume point and player state.
   const mediaId = isTv ? `tv-${id}-s${season}e${episode}` : `movie-${id}`;
   const urlSourceValue = searchParams.get("source");
-  const urlSource =
-    urlSourceValue === "vidnest" || urlSourceValue === "2"
-      ? "vidnest"
-      : urlSourceValue === "netnaija" ||
-          urlSourceValue === "server3" ||
-          urlSourceValue === "vidsrc" ||
-          urlSourceValue === "3" ||
-          urlSourceValue === "4"
-        ? "netnaija"
-        : "viduki";
-  const [sourceId, setSourceId] = useState(urlSource);
+  const hasExplicitSource = Boolean(urlSourceValue);
+  const storedResume = readStore(resumeKey(mediaId), null);
+  const resumeServerId = lookupSourceId(storedResume?.server);
+  const initialSource = hasExplicitSource
+    ? sourceIdFromValue(urlSourceValue)
+    : resumeServerId || "auto";
+  const [sourceId, setSourceId] = useState(initialSource);
   const [metadata, setMetadata] = useState(null);
   const [source, setSource] = useState(null);
   const [sourceLoading, setSourceLoading] = useState(true);
@@ -96,19 +203,18 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
   const [loadingMessage, setLoadingMessage] = useState(
     "Finding a working stream…"
   );
-  const [servers, setServers] = useState([]);
-  const [serversReady, setServersReady] = useState(false);
   const [activeServer, setActiveServer] = useState(null);
-  const [switching, setSwitching] = useState(null);
+  const [nextEpisode, setNextEpisode] = useState(null);
   const [notice, setNotice] = useState(null);
   const [initialTime, setInitialTime] = useState(0);
   const [retryToken, setRetryToken] = useState(0);
   const [failedSources, setFailedSources] = useState(() => new Set());
-  const switchAbortRef = useRef(null);
   const languageRef = useRef("");
-  const autoFallbackRef = useRef(false);
-  const preferredServerRef = useRef("");
   const listSwitchRef = useRef("");
+  // A fresh Continue/Resume launch starts on the remembered server and is
+  // allowed to walk the canonical fallback order if that server cannot play.
+  const resumeFallbackRef = useRef(initialSource !== "auto");
+  const resumeTriedRef = useRef(new Set([initialSource]));
 
   const markSourceFailed = useCallback((target) => {
     if (!target) return;
@@ -130,14 +236,85 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
     });
   }, []);
 
+  // An explicit ?source=... always wins. When the parameter is absent, do not
+  // reset a resume launch back to Auto; the initial state already used the
+  // saved server.
   useEffect(() => {
-    setSourceId(urlSource);
-  }, [urlSource]);
+    if (!urlSourceValue) return;
+    setSourceId(sourceIdFromValue(urlSourceValue));
+  }, [urlSourceValue]);
+
+  // Old links may carry numeric codes or real provider names. Rewrite them to
+  // the generic alias so the address bar never exposes a server name. A resume
+  // launch without ?source= is also normalized to its generic alias.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const current = params.get("source");
+    const normalized = sourceAliasFor(sourceId);
+    if (current === normalized) return;
+    if (!current && sourceId === "auto") return;
+    params.set("source", normalized);
+    navigate(`/${mediaType}/${id}/watch?${params.toString()}`, {
+      replace: true,
+    });
+  }, [id, mediaType, navigate, sourceId]);
+
+  const autoFailedRef = useRef(new Set());
+  const currentAutoSourceRef = useRef("");
 
   useEffect(() => {
     setFailedSources(new Set());
+    autoFailedRef.current = new Set();
     listSwitchRef.current = "";
   }, [mediaId]);
+
+  const selectSource = useCallback(
+    (nextSource) => {
+      const params = new URLSearchParams(window.location.search);
+      if (!nextSource || nextSource === "auto") {
+        params.set("source", "auto");
+      } else {
+        params.set("source", sourceAliasFor(nextSource));
+      }
+      const query = params.toString();
+      navigate(`/${mediaType}/${id}/watch${query ? `?${query}` : ""}`, {
+        replace: true,
+      });
+    },
+    [id, mediaType, navigate]
+  );
+
+  const fallbackToNextServer = useCallback(
+    (failedSource, reason = "") => {
+      if (!resumeFallbackRef.current) return false;
+      if (failedSource) resumeTriedRef.current.add(failedSource);
+
+      const nextSource =
+        AUTO_SERVER_ORDER.find(
+          (candidate) => !resumeTriedRef.current.has(candidate)
+        ) || "";
+
+      if (!nextSource) {
+        resumeFallbackRef.current = false;
+        return false;
+      }
+
+      resumeTriedRef.current.add(nextSource);
+      listSwitchRef.current = nextSource;
+      setSourceError(null);
+      setSourceLoading(true);
+      setNotice({
+        id: Date.now(),
+        text: `${reason ? `${reason} ` : ""}Trying ${serverDisplayName(nextSource)}…`,
+        tone: "error",
+        duration: 4200,
+      });
+      setSourceId(nextSource);
+      selectSource(nextSource);
+      return true;
+    },
+    [selectSource]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -145,32 +322,21 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
     const stored = readStore(resumeKey(mediaId), null);
     const startAt = Number(stored?.position);
 
-    const pendingServer =
-      sourceId === "viduki" ? preferredServerRef.current : "";
     const switchingList = listSwitchRef.current === sourceId;
-    preferredServerRef.current = "";
     listSwitchRef.current = "";
 
-    autoFallbackRef.current = false;
     setInitialTime(Number.isFinite(startAt) && startAt > 5 ? startAt : 0);
     setSource(null);
     setSourceError(null);
     setSourceLoading(true);
     setActiveServer(null);
-    setSwitching(null);
     setNotice(null);
     setLoadingMessage(
       switchingList
-        ? sourceId === "vidnest"
-          ? "Trying Server List 2…"
-          : sourceId === "netnaija"
-            ? "Trying Server List 3…"
-            : "Trying Server List 1…"
-        : sourceId === "vidnest"
-          ? "Getting your stream ready…"
-          : sourceId === "netnaija"
-            ? "Matching this title on Netnaija…"
-            : pendingServer
+        ? `Trying ${serverDisplayName(sourceId)}…`
+        : sourceId === "netnaija"
+          ? "Matching this title…"
+          : "Getting your stream ready…"
     );
 
     const start = async () => {
@@ -190,97 +356,208 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
           typeof details.original_language === "string"
             ? details.original_language
             : "";
+
+        if (isTv) {
+          const seasons = Array.isArray(details.seasons) ? details.seasons : [];
+          const currentSeason = seasons.find(
+            (item) => Number(item.season_number) === season
+          );
+          const currentEpisodeCount = Number(currentSeason?.episode_count || 0);
+          if (currentSeason && episode < currentEpisodeCount) {
+            setNextEpisode({ season, episode: episode + 1 });
+          } else {
+            const nextSeason = seasons
+              .filter(
+                (item) =>
+                  Number(item.season_number) > season &&
+                  Number(item.episode_count || 0) > 0
+              )
+              .sort(
+                (a, b) =>
+                  Number(a.season_number) - Number(b.season_number)
+              )[0];
+            setNextEpisode(
+              nextSeason
+                ? { season: Number(nextSeason.season_number), episode: 1 }
+                : null
+            );
+          }
+        } else {
+          setNextEpisode(null);
+        }
       }
 
       const lang = languageRef.current;
       const langParam = lang ? `&lang=${encodeURIComponent(lang)}` : "";
-      const serverParam = pendingServer
-        ? `&srv=${encodeURIComponent(pendingServer)}`
-        : "";
-      // Netnaija matches on the canonical title and release year. The server can
-      // read both from TMDB, but sending what this page already has avoids a
-      // second TMDB request and keeps the match exact.
-      const titleParam =
-        sourceId === "netnaija" && details
-          ? `&title=${encodeURIComponent(
-              details.title || details.name || ""
-            )}&year=${encodeURIComponent(
-              String(details.release_date || details.first_air_date || "").slice(
-                0,
-                4
-              )
-            )}`
-          : "";
       const episodeParam = isTv ? `&season=${season}&episode=${episode}` : "";
 
-      try {
-        // TV prefetch is skipped on purpose: a card does not know which episode
-        // the visitor will pick, so a series-wide prefetch would be wrong.
+      const tryOne = async (src) => {
+        // Netnaija matches on the canonical title and release year.
+        const titleParam =
+          src === "netnaija" && details
+            ? `&title=${encodeURIComponent(
+                details.title || details.name || ""
+              )}&year=${encodeURIComponent(
+                String(details.release_date || details.first_air_date || "").slice(0, 4)
+              )}`
+            : "";
+
         const prefetched =
-          pendingServer || isTv
+          isTv || sourceId === "auto"
             ? null
             : consumePrefetchedStream(
                 prefetchKey({
                   mediaId: tmdbId,
                   mediaType: "movie",
-                  source: sourceId,
+                  source: src,
                   language: lang,
                 })
               );
 
         let data = prefetched;
         if (!data) {
-          const response = await fetch(
-            `/api/extract?tmdb=${encodeURIComponent(tmdbId)}&type=${mediaType}&source=${sourceId}${serverParam}${langParam}${titleParam}${episodeParam}`,
-            { signal: controller.signal }
-          );
+          let response;
+          try {
+            const fetchPromise = fetch(
+              `/api/extract?tmdb=${encodeURIComponent(tmdbId)}&type=${mediaType}&source=${src}${langParam}${titleParam}${episodeParam}`
+            );
+            const timeoutPromise = new Promise((_, reject) =>
+              window.setTimeout(
+                () => reject(new Error("TIMEOUT")),
+                sourceTimeoutMs(src)
+              )
+            );
+            response = await Promise.race([fetchPromise, timeoutPromise]);
+          } catch (error) {
+            // timeout or network error
+            throw error?.message === "TIMEOUT"
+              ? new Error("Request timed out.")
+              : error;
+          }
           try {
             data = await response.json();
           } catch {
             data = null;
           }
-          if (cancelled) return;
+          if (cancelled) return null;
           if (!response.ok || !data?.streamUrl) {
             throw new Error(
               extractionMessage(
                 data,
-                sourceId === "vidnest"
-                  ? "Server List 2 could not find a playable stream. Try Server List 1 or choose another server."
-                  : sourceId === "netnaija"
-                    ? "Server List 3 could not find this title. Try Server List 1 or Server List 2."
-                    : "Server List 1 could not find a playable stream. Try Server List 2, try again, or choose a specific server."
+                `${serverDisplayName(src)} could not find a playable stream.`
               )
             );
           }
         }
+        return { data, src };
+      };
 
-        clearSourceFailed(sourceId);
-        setSource(sourceForData(data, { sourceId }));
-        setActiveServer(
-          data.server ||
-            (sourceId === "vidnest"
-              ? "Vidnest"
-              : sourceId === "netnaija"
-                ? "Netnaija"
-                : null)
+      const isAuto = sourceId === "auto";
+
+      // Auto mode delegates the server walk to the backend chain, which already
+      // hedges fast sources and time-limits slow ones. The loader only shows
+      // generic server labels while it works; a codec failure adds that source
+      // to `exclude` so the next pass picks a different server.
+      const progressTimer = isAuto
+        ? window.setInterval(() => {
+            const names = AUTO_SERVER_ORDER.filter(
+              (s) => !autoFailedRef.current.has(s)
+            );
+            const step = Math.floor(Date.now() / 1500) % Math.max(1, names.length);
+            setLoadingMessage(
+              `Checking ${serverDisplayName(names[step] || "server")}…`
+            );
+          }, 1500)
+        : null;
+
+      const tryAuto = async () => {
+        // Walk the canonical order on the client so Vidly, VidRock, Viduki and
+        // Vidnest are all included in the exact requested sequence.
+        const order = AUTO_SERVER_ORDER.filter(
+          (source) => !autoFailedRef.current.has(source)
         );
+        let lastError = null;
+
+        for (const candidate of order) {
+          if (cancelled) return null;
+          try {
+            const result = await tryOne(candidate);
+            if (cancelled) return null;
+            if (result?.data?.streamUrl) return result.data;
+          } catch (error) {
+            if (cancelled) return null;
+            lastError = error;
+          }
+        }
+
+        if (lastError) throw lastError;
+        throw new Error("No server could find a playable stream for this title.");
+      };
+
+      try {
+        let data = null;
+        if (isAuto) {
+          data = await tryAuto();
+        } else {
+          const single = await tryOne(sourceId);
+          data = single?.data;
+        }
+        if (cancelled || !data?.streamUrl) return;
+        const resolvedSource = isAuto
+          ? lookupSourceId(data.source) ||
+            lookupSourceId(currentAutoSourceRef.current) ||
+            "auto"
+          : sourceId;
+        clearSourceFailed(resolvedSource);
+        currentAutoSourceRef.current = resolvedSource;
+        setSource(sourceForData(data));
+        setActiveServer(resolvedSource);
         setSourceError(null);
         setSourceLoading(false);
         setLoadingMessage("");
+        try {
+          localStorage.setItem(`watchall:preferred-source:${tmdbId}`, resolvedSource);
+        } catch {
+          void 0;
+        }
       } catch (error) {
-        if (cancelled || error.name === "AbortError") return;
-        markSourceFailed(sourceId);
-        setSourceError({
-          title: "Unable to start playback",
-          message:
-            error.message ||
-            "The stream could not be started. Try another server list or choose another server.",
-        });
+        if (cancelled || error?.name === "AbortError") return;
+        if (isAuto) {
+          setSourceError({
+            title: "No playable stream found",
+            message:
+              error.message ||
+              "None of the available servers had a playable stream for this title. Try again or choose a specific server.",
+          });
+        } else {
+          markSourceFailed(sourceId);
+          if (
+            fallbackToNextServer(
+              sourceId,
+              "That server could not start this title."
+            )
+          ) {
+            return;
+          }
+          setSourceError({
+            title: "Unable to start playback",
+            message:
+              error.message ||
+              "The stream could not be started. Try another server or choose another server.",
+          });
+        }
         setSourceLoading(false);
+        setLoadingMessage("");
+      } finally {
+        if (progressTimer) window.clearInterval(progressTimer);
       }
     };
 
-    start();
+    try {
+      start();
+    } catch (e) {
+      console.error("start() sync throw:", e);
+    }
 
     return () => {
       cancelled = true;
@@ -289,42 +566,17 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
   }, [
     clearSourceFailed,
     episode,
+    fallbackToNextServer,
     id,
     isTv,
     markSourceFailed,
+    mediaId,
     mediaType,
     retryToken,
     season,
     sourceId,
+    tmdbId,
   ]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let cancelled = false;
-
-    const loadServers = async () => {
-      try {
-        const response = await fetch("/api/servers", {
-          signal: controller.signal,
-        });
-        const data = await response.json();
-        if (!cancelled && response.ok) {
-          setServers(Array.isArray(data.servers) ? data.servers : []);
-        }
-      } catch {
-        if (!cancelled) setServers([]);
-      } finally {
-        if (!cancelled) setServersReady(true);
-      }
-    };
-
-    loadServers();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, []);
 
   useEffect(() => {
     const title = metadata?.title;
@@ -334,221 +586,90 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
     };
   }, [metadata]);
 
-  useEffect(
-    () => () => {
-      switchAbortRef.current?.abort();
-    },
-    []
-  );
-
-  const selectSource = useCallback(
-    (nextSource) => {
-      const params = new URLSearchParams(window.location.search);
-      if (nextSource === "vidnest") params.set("source", "2");
-      else if (nextSource === "netnaija") params.set("source", "3");
-      else params.delete("source");
-      const query = params.toString();
-      navigate(`/${mediaType}/${id}/watch${query ? `?${query}` : ""}`, {
-        replace: true,
-      });
-    },
-    [id, mediaType, navigate]
-  );
-
   const switchServer = useCallback(
-    async (name) => {
-      if (!name) return;
-      if (name === activeServer) {
+    (name) => {
+      const nextSource = lookupSourceId(name);
+      if (!nextSource || nextSource === "auto") return;
+
+      if (nextSource === activeServer || nextSource === sourceId) {
         setNotice({
           id: Date.now(),
-          text: `Already playing from ${serverDisplayName(name)}.`,
+          text: `Already playing from ${serverDisplayName(nextSource)}.`,
           tone: "default",
         });
         return;
       }
-      if (switching) return;
 
-      if (name === "Vidnest") {
-        if (sourceId === "vidnest") return;
-        preferredServerRef.current = "";
-        setSourceId("vidnest");
-        selectSource("vidnest");
-        return;
-      }
-      if (name === "Netnaija") {
-        if (sourceId === "netnaija") return;
-        preferredServerRef.current = "";
-        setSourceId("netnaija");
-        selectSource("netnaija");
-        return;
-      }
-
-      if (sourceId === "vidnest") {
-        preferredServerRef.current = name;
-        setSourceId("viduki");
-        selectSource("viduki");
-        return;
-      }
-
-      switchAbortRef.current?.abort();
-      const controller = new AbortController();
-      switchAbortRef.current = controller;
-      setSwitching(name);
-
-      const lang = languageRef.current;
-      const langParam = lang ? `&lang=${encodeURIComponent(lang)}` : "";
-      const episodeParam = isTv ? `&season=${season}&episode=${episode}` : "";
-
-      try {
-        const response = await fetch(
-          `/api/extract?tmdb=${encodeURIComponent(tmdbId)}&type=${mediaType}&source=viduki&srv=${encodeURIComponent(name)}${langParam}${episodeParam}`,
-          { signal: controller.signal }
-        );
-        let data = null;
-        try {
-          data = await response.json();
-        } catch {
-          data = null;
-        }
-        if (controller.signal.aborted) return;
-        if (!response.ok || !data?.streamUrl) {
-          throw new Error(
-            extractionMessage(data, `Could not switch to ${name}.`)
-          );
-        }
-
-        clearSourceFailed(sourceId);
-        setSource(
-          sourceForData(data, {
-            sourceId: "viduki",
-            server: name,
-          })
-        );
-        setActiveServer(data.server || name);
-        setSourceError(null);
-        setSourceLoading(false);
-        setNotice({
-          id: Date.now(),
-          text: `Now playing from ${serverDisplayName(data.server || name)}.`,
-          tone: "success",
-        });
-      } catch (error) {
-        if (controller.signal.aborted || error.name === "AbortError") return;
-        setNotice({
-          id: Date.now(),
-          text:
-            error.message ||
-            `Could not switch to ${serverDisplayName(name)}. Please try another server.`,
-          tone: "error",
-          duration: 6500,
-        });
-      } finally {
-        if (switchAbortRef.current === controller) {
-          switchAbortRef.current = null;
-          setSwitching(null);
-        }
-      }
+      resumeFallbackRef.current = false;
+      resumeTriedRef.current = new Set();
+      listSwitchRef.current = nextSource;
+      setSourceError(null);
+      setSourceLoading(true);
+      setNotice(null);
+      setLoadingMessage(`Trying ${serverDisplayName(nextSource)}…`);
+      setSourceId(nextSource);
+      selectSource(nextSource);
     },
-    [
-      activeServer,
-      clearSourceFailed,
-      episode,
-      id,
-      isTv,
-      mediaType,
-      season,
-      selectSource,
-      sourceId,
-      switching,
-    ]
+    [activeServer, selectSource, sourceId]
   );
 
   const switchSourceList = useCallback(
     (nextSource) => {
-      if (!nextSource || nextSource === sourceId) return;
-      if (sourceLoading || switching) return;
-      switchAbortRef.current?.abort();
-      listSwitchRef.current = nextSource;
-      preferredServerRef.current = "";
+      const normalized = lookupSourceId(nextSource);
+      if (!normalized || normalized === sourceId) return;
+      if (sourceLoading) return;
+      resumeFallbackRef.current = false;
+      resumeTriedRef.current = new Set();
+      listSwitchRef.current = normalized;
       setSourceError(null);
       setSourceLoading(true);
-      setSwitching(null);
       setNotice(null);
-      setLoadingMessage(
-        nextSource === "vidnest"
-          ? "Trying Server List 2…"
-          : nextSource === "netnaija"
-            ? "Trying Server List 3…"
-            : "Trying Server List 1…"
-      );
-      setSourceId(nextSource);
-      selectSource(nextSource);
+      setLoadingMessage(`Trying ${serverDisplayName(normalized)}…`);
+      setSourceId(normalized);
+      selectSource(normalized);
     },
-    [selectSource, sourceId, sourceLoading, switching]
+    [selectSource, sourceId, sourceLoading]
   );
 
-  const sourceServers = useMemo(() => {
-    const viduki = servers.map((server) => ({
-      ...server,
-      group: "Server List 1",
-    }));
-    const vidnest = [
-      {
-        name: "Vidnest",
-        label: "Server List 2",
-        language: "",
-        mp4: false,
-        upscale: false,
-        group: "Server List 2",
-      },
-    ];
-    const netnaija = [
-      {
-        name: "Netnaija",
-        label: "Server List 3",
-        language: "",
-        mp4: true,
-        upscale: false,
-        group: "Server List 3",
-      },
-    ];
-    if (sourceId === "vidnest") return [...vidnest, ...viduki, ...netnaija];
-    if (sourceId === "netnaija") return [...netnaija, ...viduki, ...vidnest];
-    return [...viduki, ...vidnest, ...netnaija];
-  }, [servers, sourceId]);
-
   const handleFatalPlaybackError = useCallback(
-    (error, failedSource) => {
+    (error) => {
       markSourceFailed(sourceId);
-      if (
-        autoFallbackRef.current ||
-        sourceId === "vidnest" ||
-        sourceId === "netnaija"
-      )
-        return;
-      if (activeServer) return;
-      const listServers = servers.filter(
-        (item) => item.group === "Server List 1"
-      );
-      if (!listServers.length) return;
-      const current = failedSource?.server || activeServer;
-      const currentIndex = listServers.findIndex((item) => item.name === current);
-      const next =
-        listServers[
-          currentIndex >= 0 ? (currentIndex + 1) % listServers.length : 0
-        ];
-      if (!next || next.name === current) return;
 
-      autoFallbackRef.current = true;
-      setNotice({
-        id: Date.now(),
-        text: `${error?.title || "Playback failed"}. Trying ${serverDisplayName(next.name)}…`,
-        tone: "error",
-        duration: 5000,
-      });
-      switchServer(next.name);
+      if (sourceId === "auto") {
+        const current = currentAutoSourceRef.current;
+        if (current) autoFailedRef.current.add(current);
+        const remaining = AUTO_SERVER_ORDER.filter(
+          (source) => !autoFailedRef.current.has(source)
+        );
+        if (remaining.length > 0) {
+          setNotice({
+            id: Date.now(),
+            text: `${error?.title || "Playback failed"}. Trying next server…`,
+            tone: "error",
+            duration: 4000,
+          });
+          setRetryToken((value) => value + 1);
+          return;
+        }
+        setSourceError({
+          title: "No playable stream found",
+          message:
+            "None of the available servers had a playable stream for this title. Try again or choose another server.",
+        });
+        setSourceLoading(false);
+        return;
+      }
+
+      if (
+        fallbackToNextServer(
+          sourceId,
+          error?.title || "Playback failed on the saved server."
+        )
+      ) {
+        return;
+      }
     },
-    [activeServer, markSourceFailed, servers, sourceId, switchServer]
+    [fallbackToNextServer, markSourceFailed, sourceId]
   );
 
   const handleRetrySource = useCallback(() => {
@@ -561,13 +682,17 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
     else navigate("/");
   }, [navigate]);
 
+  const handleNextEpisode = useCallback(() => {
+    if (!nextEpisode || !isTv) return;
+    const params = new URLSearchParams(window.location.search);
+    params.set("season", String(nextEpisode.season));
+    params.set("episode", String(nextEpisode.episode));
+    params.set("source", sourceAliasFor(sourceId));
+    navigate(`/tv/${id}/watch?${params.toString()}`);
+  }, [id, isTv, navigate, nextEpisode, sourceId]);
+
   const otherSourceId = sourceId === "vidnest" ? "viduki" : "vidnest";
-  const otherSourceLabel =
-    otherSourceId === "vidnest"
-      ? "Server List 2"
-      : otherSourceId === "netnaija"
-        ? "Server List 3"
-        : "Server List 1";
+  const otherSourceLabel = serverDisplayName(otherSourceId);
   const currentSourceFailed =
     failedSources.has(sourceId) || Boolean(sourceError);
   const bothSourcesFailed =
@@ -591,7 +716,7 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
           ) : sourceError ? (
             <div className="wa-player-error">
               <h2>{sourceError.title || "Unable to load the video"}</h2>
-              <p>{sourceError.message || "Try another server list."}</p>
+              <p>{sourceError.message || "Try another server."}</p>
             </div>
           ) : (
             <iframe
@@ -613,10 +738,10 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
           originalLanguage={metadata?.originalLanguage || ""}
           mediaId={mediaId}
           initialTime={initialTime}
-          servers={sourceServers}
-          serversReady={serversReady}
+          servers={PLAYER_SERVERS}
+          serversReady
           activeServer={activeServer}
-          switchingServer={switching}
+          switchingServer={null}
           onSelectServer={switchServer}
           onRetrySource={handleRetrySource}
           onTryOtherSource={handleTryOtherSource}
@@ -624,7 +749,10 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
           bothSourcesFailed={bothSourcesFailed}
           onBack={handleBack}
           onFatalPlaybackError={handleFatalPlaybackError}
+          autoMode={sourceId === "auto"}
           notice={notice}
+          nextEpisode={nextEpisode}
+          onNextEpisode={handleNextEpisode}
         />
       )}
     </>

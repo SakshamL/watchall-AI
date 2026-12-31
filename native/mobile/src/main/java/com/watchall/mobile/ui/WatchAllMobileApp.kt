@@ -56,7 +56,6 @@ import com.watchall.core.vm.HomeViewModel
 import com.watchall.core.vm.PlayerViewModel
 import com.watchall.core.vm.SearchViewModel
 import com.watchall.core.vm.SettingsViewModel
-import com.watchall.mobile.ui.components.SourcePickerDialog
 import com.watchall.mobile.ui.screens.DetailsScreen
 import com.watchall.mobile.ui.screens.HomeScreen
 import com.watchall.mobile.ui.screens.BrowseScreen
@@ -90,7 +89,6 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
     var tab by rememberSaveable { mutableStateOf(RootTab.HOME) }
     val overlays = remember { mutableStateListOf<Overlay>() }
     var sessionCounter by remember { mutableLongStateOf(0L) }
-    var pendingPlay by remember { mutableStateOf<PlayerRequest?>(null) }
     val tabStateHolder = rememberSaveableStateHolder()
 
     val homeViewModel = watchAllViewModel<HomeViewModel> {
@@ -107,10 +105,6 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
     }
 
     fun goBack() {
-        if (pendingPlay != null) {
-            pendingPlay = null
-            return
-        }
         val removed = if (overlays.isNotEmpty()) overlays.removeAt(overlays.lastIndex) else null
         if (removed is Overlay.Player) refreshAfterPlayer()
         if (removed == null && tab != RootTab.HOME) tab = RootTab.HOME
@@ -120,17 +114,17 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
         overlays.add(Overlay.Details(mediaId, mediaType))
     }
 
-    // Playback always goes through the server picker first, mirroring the TV
-    // app and the web player. The chosen list is stored on the request so the
-    // player starts its extraction from the list the user picked.
-    fun openPlayer(request: PlayerRequest) {
-        pendingPlay = request
-    }
-
+    // Play now starts immediately in auto mode, exactly like the web player:
+    // the backend walks VidRock -> Movy -> the fast tier and the player fails
+    // over to the next provider when a stream cannot be decoded. The source
+    // sheet inside the player still lets the viewer pick any list or server.
     fun startPlayback(request: PlayerRequest, source: SourceList) {
-        pendingPlay = null
         sessionCounter += 1
         overlays.add(Overlay.Player(request.copy(initialSource = source), sessionCounter))
+    }
+
+    fun openPlayer(request: PlayerRequest) {
+        startPlayback(request, request.initialSource)
     }
 
     fun resume(entry: ResumeEntry) {
@@ -143,7 +137,7 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
         }
     }
 
-    BackHandler(enabled = pendingPlay != null || overlays.isNotEmpty() || tab != RootTab.HOME) {
+    BackHandler(enabled = overlays.isNotEmpty() || tab != RootTab.HOME) {
         goBack()
     }
 
@@ -199,6 +193,15 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
                 PlayerScreen(
                     viewModel = playerViewModel,
                     onBack = ::goBack,
+                    onNextEpisode = { nextRequest ->
+                        sessionCounter += 1
+                        val index = overlays.indexOfFirst { it is Overlay.Player }
+                        if (index >= 0) {
+                            overlays[index] = Overlay.Player(nextRequest, sessionCounter)
+                        } else {
+                            overlays.add(Overlay.Player(nextRequest, sessionCounter))
+                        }
+                    },
                 )
             }
 
@@ -288,14 +291,5 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
                 }
             }
         }
-    }
-
-    pendingPlay?.let { request ->
-        SourcePickerDialog(
-            mediaType = request.mediaType,
-            initialSource = request.initialSource,
-            onSelect = { source -> startPlayback(request, source) },
-            onDismiss = { pendingPlay = null },
-        )
     }
 }

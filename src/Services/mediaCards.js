@@ -60,3 +60,12 @@ export const ratingLabel = (value) => {
   if (!Number.isFinite(rating) || rating <= 0) return "";
   return rating.toFixed(1);
 };
+
+/** 1757682 -> "1.8M". Used next to the star so vote volume is always visible. */
+export const compactCount = (value) => {
+  const count = Number(value);
+  if (!Number.isFinite(count) || count <= 0) return "";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${Math.round(count / 1_000)}K`;
+  return String(Math.round(count));
+};

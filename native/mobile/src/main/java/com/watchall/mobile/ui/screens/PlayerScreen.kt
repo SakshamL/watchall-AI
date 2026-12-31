@@ -9,6 +9,9 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -32,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Layers
@@ -69,6 +74,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,7 +88,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.forEachGesture
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,7 +110,12 @@ import com.watchall.core.data.PlayerRequest
 import com.watchall.core.data.ServerInfo
 import com.watchall.core.data.SourceList
 import com.watchall.core.data.TrackChoice
+import com.watchall.core.playback.CaptionLayout
+import com.watchall.core.playback.CaptionPreferences
+import com.watchall.core.playback.CaptionSize
 import com.watchall.core.playback.PlaybackController
+import com.watchall.core.playback.applyCaptionBottomPadding
+import com.watchall.core.playback.applyCaptionSize
 import com.watchall.core.vm.NoticeTone
 import com.watchall.core.vm.PlayerUiState
 import com.watchall.core.vm.PlayerViewModel
@@ -136,6 +149,7 @@ private enum class PlayerSheet {
 fun PlayerScreen(
     viewModel: PlayerViewModel,
     onBack: () -> Unit,
+    onNextEpisode: (PlayerRequest) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -164,6 +178,25 @@ fun PlayerScreen(
     ) }
     var gestureLabel by remember { mutableStateOf<String?>(null) }
     var gestureJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val density = LocalDensity.current
+    val captionPreferences = remember(context) { CaptionPreferences(context) }
+    var captionSize by remember { mutableStateOf(captionPreferences.load()) }
+    var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+    val captionLiftTarget = if (controlsVisible) {
+        with(density) { controlsPanelHeightPx.toDp() } +
+            (CaptionLayout.CONTROLS_GAP_DP - CaptionLayout.BASE_BOTTOM_DP).dp
+    } else {
+        0.dp
+    }
+    val captionLift by animateDpAsState(
+        targetValue = captionLiftTarget.coerceAtLeast(0.dp),
+        animationSpec = tween(
+            durationMillis = CaptionLayout.ANIMATION_DURATION_MS,
+            easing = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f),
+        ),
+        label = "caption-lift",
+    )
+    val captionLiftPx = with(density) { captionLift.toPx() }
 
     fun exitPlayer() {
         viewModel.saveProgressAtExit(controller.currentPositionMs(), snapshot.durationMs)
@@ -192,7 +225,7 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(state.stream?.activeVariant?.playbackUrl) {
+    LaunchedEffect(state.loadToken, state.stream?.activeVariant?.playbackUrl) {
         val stream = state.stream ?: return@LaunchedEffect
         if (stream.type == "embed") return@LaunchedEffect
         controller.load(
@@ -264,9 +297,18 @@ fun PlayerScreen(
                         resizeMode = resizeMode
                         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         keepScreenOn = true
+                        subtitleView?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                            subtitleView?.applyCaptionBottomPadding()
+                        }
                     }
                 },
-                update = { view -> view.resizeMode = resizeMode },
+                update = { view ->
+                    view.resizeMode = resizeMode
+                    view.subtitleView?.let { captionView ->
+                        captionView.applyCaptionSize(captionSize)
+                        captionView.translationY = -captionLiftPx
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -375,7 +417,9 @@ fun PlayerScreen(
                         },
                     )
                     PlayerBottomBar(
-                        modifier = Modifier.align(Alignment.BottomCenter),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .onSizeChanged { controlsPanelHeightPx = it.height },
                         snapshot = snapshot,
                         state = state,
                         scrubbing = scrubbing,
@@ -414,6 +458,27 @@ fun PlayerScreen(
                             else -> "Fit"
                         },
                     )
+                }
+            }
+
+            if (snapshot.isEnded && state.nextEpisode != null) {
+                Button(
+                    onClick = {
+                        viewModel.nextEpisodeRequest()?.let(onNextEpisode)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 96.dp)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PlayerColors.Accent,
+                        contentColor = Color.Black,
+                    ),
+                ) {
+                    Icon(Icons.Filled.SkipNext, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Next episode", fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -491,6 +556,11 @@ fun PlayerScreen(
                 onSelectText = {
                     controller.setTextTrack(it)
                     sheet = null
+                },
+                captionSize = captionSize,
+                onSelectCaptionSize = { size ->
+                    captionSize = size
+                    captionPreferences.save(size)
                 },
                 onSelectSpeed = {
                     controller.setSpeed(it)
@@ -579,7 +649,7 @@ private fun PlayerTopBar(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = state.sourceList.displayName,
+                    text = state.activeSourceName ?: state.sourceList.displayName,
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White,
                 )
@@ -736,11 +806,6 @@ private fun PlayerBottomBar(
                 label = "Quality",
                 onClick = onOpenQuality,
             )
-            PlayerAction(
-                icon = Icons.Outlined.Speed,
-                label = "${snapshot.speed}×",
-                onClick = onOpenSpeed,
-            )
         }
     }
 }
@@ -816,9 +881,9 @@ private fun PlayerLoadingOverlay(
             Spacer(Modifier.height(20.dp))
             Text(
                 text = if (state.sourceList == SourceList.SERVER_TWO) {
-                    "Server List 2 can take up to 30 seconds to find a stream."
+                    "Server 2 can take up to 30 seconds to find a stream."
                 } else if (state.sourceList == SourceList.SERVER_THREE) {
-                    "Server List 3 matches this exact title on Netnaija."
+                    "Server 3 matches this exact title."
                 } else {
                     "Choosing the best available player. This usually takes a few seconds."
                 },
@@ -949,118 +1014,118 @@ private fun PlayerSheetContent(
     onSelectQuality: (Int?) -> Unit,
     onSelectAudio: (String) -> Unit,
     onSelectText: (String?) -> Unit,
+    captionSize: CaptionSize,
+    onSelectCaptionSize: (CaptionSize) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectList: (SourceList) -> Unit,
     onSelectServer: (String) -> Unit,
     onRetryServers: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var activeMenu by remember(sheet) { mutableStateOf<PlayerSheet?>(sheet) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 28.dp),
     ) {
-        Text(
-            text = when (sheet) {
-                PlayerSheet.SOURCE -> "Playback source"
-                PlayerSheet.QUALITY -> "Video quality"
-                PlayerSheet.AUDIO -> "Audio track"
-                PlayerSheet.SUBTITLES -> "Subtitles"
-                PlayerSheet.SPEED -> "Playback speed"
-            },
-            style = MaterialTheme.typography.titleLarge,
-            color = WatchColors.Text,
-        )
-        Spacer(Modifier.height(5.dp))
-        Text(
-            text = when (sheet) {
-                PlayerSheet.SOURCE -> "Switch lists without losing your place."
-                else -> "Changes apply immediately."
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = WatchColors.TextMuted,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (activeMenu != null) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back to options",
+                    tint = WatchColors.Text,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { activeMenu = null }
+                        .padding(6.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = when (activeMenu) {
+                    PlayerSheet.SOURCE -> "Servers"
+                    PlayerSheet.QUALITY -> "Quality"
+                    PlayerSheet.AUDIO -> "Audio"
+                    PlayerSheet.SUBTITLES -> "Subtitles"
+                    PlayerSheet.SPEED -> "Playback speed"
+                    null -> "Options"
+                },
+                style = MaterialTheme.typography.titleLarge,
+                color = WatchColors.Text,
+            )
+        }
         Spacer(Modifier.height(18.dp))
 
-        when (sheet) {
+        when (activeMenu) {
+            null -> PlayerMainMenu(
+                state = state,
+                snapshot = snapshot,
+                selectedQuality = selectedQuality,
+                onOpen = { activeMenu = it },
+            )
+
             PlayerSheet.SOURCE -> {
-                state.availableSources.forEach { source ->
+                val activeParent = state.activeSource
+                    ?: state.sourceList.takeIf { it != SourceList.AUTO }
+                val parentSources = state.availableSources.filter { it != SourceList.AUTO }
+                val playingSource = parentSources.firstOrNull { it == activeParent }
+
+                OptionRow(
+                    title = SourceList.AUTO.displayName,
+                    subtitle = SourceList.AUTO.hint,
+                    selected = state.sourceList == SourceList.AUTO,
+                    enabled = true,
+                    onClick = {
+                        if (state.sourceList != SourceList.AUTO) onSelectList(SourceList.AUTO) else onDismiss()
+                    },
+                )
+
+                if (playingSource != null) {
+                    Spacer(Modifier.height(14.dp))
+                    ServerGroupHeader("Playing")
                     OptionRow(
-                        title = source.displayName,
-                        subtitle = when (source) {
-                            SourceList.SERVER_ONE -> "Recommended · movies and TV shows"
-                            SourceList.SERVER_TWO -> "Alternative"
-                            SourceList.SERVER_THREE -> "Netnaija · movies and TV shows"
-                        },
-                        selected = state.sourceList == source,
+                        title = playingSource.displayName,
+                        subtitle = playingSource.hint,
+                        selected = true,
                         enabled = true,
-                        onClick = {
-                            if (state.sourceList != source) onSelectList(source) else onDismiss()
-                        },
+                        onClick = onDismiss,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(WatchColors.TextMuted.copy(alpha = 0.18f)),
                     )
                 }
-                if (state.availableSources.contains(SourceList.SERVER_ONE)) {
-                    Spacer(Modifier.height(18.dp))
-                    Text(
-                        text = "PLAYERS ON SERVER LIST 1",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = WatchColors.TextMuted,
-                        letterSpacing = 1.2.sp,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    if (state.serversLoading) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = PlayerColors.Accent,
-                                strokeWidth = 2.dp,
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = "Checking available players…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = WatchColors.TextMuted,
-                            )
-                        }
-                    } else if (state.servers.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Player list unavailable.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = WatchColors.TextMuted,
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                text = "Retry",
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onRetryServers)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = PlayerColors.Accent,
-                            )
-                        }
-                    } else {
-                        state.servers
-                            .filterNot { it.name.equals("vidnest", ignoreCase = true) }
-                            .forEach { server ->
-                                OptionRow(
-                                    title = server.displayName,
-                                    subtitle = listOf(server.language, "Server List 1").filter { it.isNotBlank() }.joinToString(" · "),
-                                    selected = state.activeServer == server.name,
-                                    enabled = true,
-                                    onClick = { onSelectServer(server.name) },
-                                )
-                            }
+
+                Spacer(Modifier.height(12.dp))
+                ServerGroupHeader("Other Servers")
+                parentSources
+                    .filter { it != activeParent }
+                    .forEach { source ->
+                        OptionRow(
+                            title = source.displayName,
+                            subtitle = source.hint,
+                            selected = false,
+                            enabled = true,
+                            onClick = {
+                                if (state.sourceList != source) onSelectList(source) else onDismiss()
+                            },
+                        )
                     }
-                }
             }
 
             PlayerSheet.QUALITY -> {
                 OptionRow(
                     title = "Auto",
-                    subtitle = "Let WatchAll choose the best quality",
+                    subtitle = if (selectedQuality == null && (snapshot.activeVideoHeight ?: 0) > 0) {
+                        "Playing ${snapshot.activeVideoHeight}p"
+                    } else {
+                        "Let WatchAll choose the best quality"
+                    },
                     selected = selectedQuality == null,
                     enabled = true,
                     onClick = { onSelectQuality(null) },
@@ -1118,6 +1183,24 @@ private fun PlayerSheetContent(
             }
 
             PlayerSheet.SUBTITLES -> {
+                ServerGroupHeader("Caption Size")
+                CaptionSize.values().forEach { size ->
+                    OptionRow(
+                        title = size.label,
+                        subtitle = "",
+                        selected = captionSize == size,
+                        enabled = true,
+                        onClick = { onSelectCaptionSize(size) },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(WatchColors.TextMuted.copy(alpha = 0.18f)),
+                )
+                Spacer(Modifier.height(12.dp))
                 OptionRow(
                     title = "Off",
                     subtitle = "Hide subtitles",
@@ -1145,19 +1228,69 @@ private fun PlayerSheetContent(
                 }
             }
 
-            PlayerSheet.SPEED -> {
-                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
-                    OptionRow(
-                        title = if (speed == 1f) "Normal (1×)" else "${speed}×",
-                        subtitle = if (speed == 1f) "Default playback speed" else "Playback speed",
-                        selected = kotlin.math.abs(snapshot.speed - speed) < 0.01f,
-                        enabled = true,
-                        onClick = { onSelectSpeed(speed) },
-                    )
-                }
-            }
+            PlayerSheet.SPEED -> Unit
         }
     }
+}
+
+@Composable
+private fun PlayerMainMenu(
+    state: PlayerUiState,
+    snapshot: com.watchall.core.playback.PlaybackSnapshot,
+    selectedQuality: Int?,
+    onOpen: (PlayerSheet) -> Unit,
+) {
+    val activeHeight = snapshot.activeVideoHeight
+    val qualityValue = when {
+        selectedQuality != null -> "${selectedQuality}p"
+        activeHeight != null && activeHeight > 0 -> "Auto · ${activeHeight}p"
+        else -> "Auto"
+    }
+    val audioTrack = snapshot.audioOptions.firstOrNull { it.id == snapshot.activeAudioId }
+    val subtitleTrack = snapshot.textOptions.firstOrNull { it.id == snapshot.activeTextId }
+    val server = state.activeSource ?: state.sourceList.takeIf { it != SourceList.AUTO }
+
+    MainMenuRow("Quality", qualityValue) { onOpen(PlayerSheet.QUALITY) }
+    MainMenuRow("Audio", audioTrack?.label ?: "Default") { onOpen(PlayerSheet.AUDIO) }
+    MainMenuRow("Subtitles", subtitleTrack?.label ?: "Off") { onOpen(PlayerSheet.SUBTITLES) }
+    MainMenuRow("Servers", server?.displayName ?: "Auto") { onOpen(PlayerSheet.SOURCE) }
+}
+
+@Composable
+private fun MainMenuRow(title: String, value: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .background(Color.White.copy(alpha = 0.04f))
+            .padding(horizontal = 14.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, color = WatchColors.Text, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Text(
+            value,
+            color = WatchColors.TextMuted,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 170.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("›", color = WatchColors.TextMuted, style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
+private fun ServerGroupHeader(text: String) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        color = PlayerColors.Accent,
+        letterSpacing = 1.2.sp,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+    )
 }
 
 @Composable

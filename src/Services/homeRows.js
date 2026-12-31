@@ -1,4 +1,5 @@
 import { movieAPI } from "./api";
+import { findDiscoveryCollection } from "./discovery/collections";
 
 /**
  * Single source of truth for the home rows.
@@ -135,7 +136,9 @@ export const homeRowSpecs = [
 ];
 
 export const findHomeRow = (id) =>
-  homeRowSpecs.find((spec) => spec.id === id) || null;
+  findDiscoveryCollection(id) ||
+  homeRowSpecs.find((spec) => spec.id === id) ||
+  null;
 
 /**
  * Keeps only usable TMDB results, removes duplicates and caps the list.

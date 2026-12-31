@@ -1736,3 +1736,1673 @@ How it was verified:
 - TV playback tested through Server List 1 (Viduki) on Game of Thrones
   (season 1, episode 1) and returned a working stream.
 - The dev server and proxy server both ran during verification.
+---
+
+Date: Sun Nov 22 2026
+Area: Stream extraction and player performance
+
+Issue/Feature:
+Implemented the researched extractor chain (NetMirror -> Netnaija/MovieBox -> 4KHDHub -> VixSrc -> iframe) with CORS-based direct playback, and switched the app's backend URL to watchall-app.vercel.app.
+
+What was changed and how it works now:
+- Added server/sources/{http,netmirror,khdhub,vixsrc,chain}.cjs implementing the new adapters in the suggested order. NetMirror and Netnaija run together (hedged); 4KHDHub and VixSrc only run when the fast tier fails.
+- Added applyCorsDecision: probes the media CDN (no Referer, ACAO: * only) for both MP4 and HLS (manifest + first segment) and sets forceProxy accordingly, so CORS-open media plays directly from the CDN instead of being proxied through Vercel.
+- Refactored the inline Netnaija branch in server/index.js into resolveNetnaijaSource and added /api/extract handling for netmirror, khdhub, vixsrc and auto (chain), with caching.
+- Viduki and Vidnest results now set forceProxy: true (their CDNs genuinely lack CORS); Netnaija forceProxy comes from the CORS probe.
+- Client trusts data.forceProxy instead of blanket sourceId checks; streamUrlFor only proxies when forceProxy is true; tuned hlsConfigFor (lowLatencyMode false, startLevel -1, larger buffers).
+- SourceSelectModal gained "Auto (Fastest)", NetMirror, 4KHDHub and VixSrc entries; Movies.jsx/TVShows.jsx map them to ?source= params; VideoPlayer.jsx parses the new source ids and defaults to auto.
+- Updated the native default API base URL and docs from watchall-media.vercel.app to watchall-app.vercel.app.
+- Fixed buildStreamCandidates so empty dash/hls arrays no longer create bogus dash/hls candidates (which caused a dash playback attempt on MP4 streams).
+
+Files affected:
+- server/index.js, server/sources/*.cjs
+- src/Components/Player/playerUtils.js, src/Components/Player/usePlaybackEngine.js
+- src/Pages/VideoPlayer.jsx, src/Pages/Movies.jsx, src/Pages/TVShows.jsx
+- src/Components/SourceSelectModal.jsx
+- native/core/build.gradle.kts, native/docs/BUILD_AND_INSTALL.md, native/tv/.../TvSettingsScreen.kt
+
+How it was verified:
+- npm run build succeeds.
+- node --check server/index.js passes.
+- Local API smoke tests: auto returns NetMirror in ~3-4 s with forceProxy false; netnaija returns forceProxy false after the CORS probe.
+- Headless Chromium playback smoke test on /movie/550/watch?source=auto no longer throws the dash playback error after the buildStreamCandidates fix.
+---
+
+Date: Sun Nov 22 2026
+Area: Native source picker parity
+
+Issue/Feature:
+Mobile and TV source choosers only listed Server List 1/2/3, so the new server lists (Auto, NetMirror, 4KHDHub, VixSrc) were not reachable from the native apps even though the backend supports them.
+
+What was changed and how it works now:
+- Added AUTO, NETMIRROR, KHDHUB and VIXSRC entries to the native SourceList enum (native/core/.../Models.kt) with matching apiIds, display names, hints and TV support.
+- Updated fromApi() to map the new ids (and numeric aliases) and to default to AUTO.
+- Updated UiText.kt sourceName() and sanitize() for the new ids.
+- Updated mobile and TV source picker dialogs and player screens so the new entries show correct subtitles and exhaustive when branches compile.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/util/UiText.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/components/SourcePickerDialog.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/components/TvSourcePickerDialog.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+
+How it was verified:
+- :core:compileDebugKotlin, :mobile:compileDebugKotlin and :tv:compileDebugKotlin all completed successfully.
+---
+
+Date: Sun Nov 22 2026
+Area: Native TV support, Auto traversal, active-server label, khdhub redirect
+
+Issue/Feature:
+Follow-up on the previous release: (1) all server lists should work for TV shows too, (2) Auto must traverse every source in order and play the first playable one, (3) the server dropdown should show "Auto (ServerName)" when an Auto pick is playing, (4) verify all servers work, (5) mobile/TV only.
+
+What was changed and how it works now:
+- Native: SERVER_TWO (vidnest) now supports TV (supportsTv = true); updated picker/player subtitles accordingly.
+- Native PlayerViewModel: when source is AUTO, activeServer is set to "Auto (<server>)" so the dropdown shows which server Auto selected.
+- khdhub.cjs: added getRedirectLinks() to decode the greenmotors interstitial (base64/rot13) and reach the HubCloud page; redirect is followed before scraping. This makes 4KHDHub resolve more often instead of returning 404.
+- vixsrc remains Cloudflare-gated (returns 404 gracefully) and viduki/vidnest/netmirror/netnaija verified working for both movie and TV.
+- Rebuilt debug and release APKs for mobile and TV.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/mobile/.../SourcePickerDialog.kt, PlayerScreen.kt
+- native/tv/.../TvSourcePickerDialog.kt, TvPlayerScreen.kt
+- server/sources/khdhub.cjs
+
+How it was verified:
+- :mobile:assembleDebug, :mobile:assembleRelease, :tv:assembleDebug, :tv:assembleRelease all BUILD SUCCESSFUL.
+- API smoke tests for all seven sources on a movie and a TV episode; Auto returns a playable stream in ~0.4 s.
+---
+
+Date: Sun Nov 22 2026
+Area: Native playback User-Agent
+
+Issue/Feature:
+Native playback of direct CDN MP4s failed with ExoPlayer ERROR_CODE_IO_BAD_HTTP_STATUS (stream stopped responding) for some titles in Auto mode. The CDN likely rejected ExoPlayer's default "WatchAll/1.0 (Android)" User-Agent.
+
+What was changed and how it works now:
+- PlaybackController.kt now uses a Chrome Android browser User-Agent for HTTP data sources, matching what the CDN accepts. Rebuilt debug and release APKs for mobile and TV.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+How it was verified:
+- :mobile:assembleDebug, :mobile:assembleRelease, :tv:assembleDebug, :tv:assembleRelease all BUILD SUCCESSFUL.
+---
+
+Date: Sun Nov 22 2026
+Area: Native playback headers
+
+Issue/Feature:
+Native direct CDN playback still failed with ERROR_CODE_IO_BAD_HTTP_STATUS after the User-Agent change, so the CDN is likely rejecting requests lacking browser-like headers (Referer/Sec-Fetch/Accept).
+
+What was changed and how it works now:
+- PlaybackController.kt now sends a default request-properties map with Referer (watchall-app.vercel.app), Accept, Accept-Language and Sec-Fetch-* headers in addition to the browser User-Agent. Rebuilt debug and release APKs for mobile and TV.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+How it was verified:
+- :mobile:assembleDebug, :mobile:assembleRelease, :tv:assembleDebug, :tv:assembleRelease all BUILD SUCCESSFUL.
+---
+
+Date: Sun Nov 22 2026
+Area: Native playback reliability
+
+Issue/Feature:
+Native direct playback of CDN MP4s still failed with ERROR_CODE_IO_BAD_HTTP_STATUS even after User-Agent and header changes, so the CDN is rejecting ExoPlayer's requests in a way headers alone cannot fix.
+
+What was changed and how it works now:
+- WatchAllRepository.extract() now rewrites every stream URL (and variant URL) to go through the backend /api/proxy endpoint, so native playback fetches media via the server (which sets the correct headers and handles Range) instead of directly from the CDN. Embed streams are left untouched.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+
+How it was verified:
+- :mobile:assembleDebug, :mobile:assembleRelease, :tv:assembleDebug, :tv:assembleRelease all BUILD SUCCESSFUL.
+---
+
+Date: Mon Nov 23 2026
+Area: HDHub4u source (web + native)
+
+Issue/Feature:
+Added HDHub4u as a new movie/TV source. It scrapes the hdhub4u index (search -> detail page -> "WATCH ONLINE" link), then deobfuscates the packed JW Player JavaScript in pure Node to recover an HLS URL on the acek-cdn.com CDN (CORS-open, so playback is direct).
+
+What was changed and how it works now:
+- server/sources/hdhub4u.cjs: search, best-match, detail-page "WATCH ONLINE" extraction, packed-JS unpacker, stream URL recovery.
+- server/index.js: source parsing for "hdhub4u"/"8", /api/extract route, applyCorsDecision, and inclusion in the Auto chain (after 4KHDHub).
+- Web: SourceSelectModal entry, VideoPlayer parsing/activeServer/selectSource/handleFatal, Movies.jsx/TVShows.jsx param mapping.
+- Native: SourceList.HDHUB4U entry, fromApi mapping, UiText sourceName/sanitize, picker and player subtitles, exhaustive when branches.
+- Rebuilt web (npm run build) and native debug/release APKs (mobile + TV).
+
+Files affected:
+- server/sources/hdhub4u.cjs (new)
+- server/index.js, server/sources/chain.cjs
+- src/Components/SourceSelectModal.jsx, src/Pages/VideoPlayer.jsx, src/Pages/Movies.jsx, src/Pages/TVShows.jsx
+- native/core/.../Models.kt, UiText.kt
+- native/mobile/.../SourcePickerDialog.kt, PlayerScreen.kt
+- native/tv/.../TvSourcePickerDialog.kt, TvPlayerScreen.kt
+
+How it was verified:
+- node --check passed for server/index.js and hdhub4u.cjs.
+- /api/extract?source=hdhub4u returns a playable HLS URL with forceProxy false.
+- npm run build succeeded.
+- :core/:mobile/:tv compileDebugKotlin and assembleDebug/assembleRelease all BUILD SUCCESSFUL.
+---
+
+Date: Mon Nov 23 2026
+Area: HDHub4u search fix
+
+Issue/Feature:
+HDHub4u returned "doesn't have this title" for movies that are actually present, because the adapter searched via "/?s=Title" (which returns the homepage, not filtered results). The site's real search endpoint is "/search/Title".
+
+What was changed and how it works now:
+- server/sources/hdhub4u.cjs search() now uses /search/<title> instead of /?s=<title>&post_type=post. Verified with "Udta Teer" and "Double Occupancy", both resolve to playable HLS streams.
+
+Files affected:
+- server/sources/hdhub4u.cjs
+
+How it was verified:
+- /api/extract?source=hdhub4u returns source=hdhub4u with a playable HLS URL for both titles.
+---
+
+Date: Mon Nov 23 2026
+Area: HDHub4u TV support
+
+Issue/Feature:
+HDHub4u returned "doesn't have this title" for TV series, because the adapter only handled the movie path (looking for a "WATCH ONLINE" link). Series pages on hdhub4u list per-episode download links (hubcdn.club) instead.
+
+What was changed and how it works now:
+- server/sources/hdhub4u.cjs now has a TV branch: parses "EPiSODE N" blocks from the series page, picks the requested episode, takes its hubcdn.club download link, and resolves the interstitial chain (hubcdn.club -> inventoryidea.com -> r2.dev direct file) via resolveInterstitial(). Returns an MP4 stream. Verified with Dhindora S1E1.
+
+Files affected:
+- server/sources/hdhub4u.cjs
+
+How it was verified:
+- /api/extract?source=hdhub4u&type=tv&tmdb=275204&season=1&episode=1 returns source=hdhub4u, type=mp4 with a playable r2.dev URL.
+---
+
+Date: Tue Nov 24 2026
+Area: Video player / HDHub4u playback speed
+
+Issue/Feature:
+HDHub4u videos buffered in the mobile/TV app even though the same video played smoothly on the HDHub4u site. Every stream was being routed through our backend proxy, which adds an extra server hop and was measured at roughly a third of the direct CDN speed.
+
+What was changed and how it works now:
+- The native app now plays stream URLs directly whenever the CDN allows it. Only CDNs that refuse direct player requests (hakunaymatata.com / bcdnxw, used by NetMirror and Netnaija) still go through the backend proxy.
+- Added an automatic safety net: if a direct playback request fails with a network/format error, the player retries the same stream through the proxy at the current position instead of showing an error.
+- HDHub4u TV episodes (MP4 on r2.dev) and movies (HLS on acek-cdn.com) now play direct, so the buffering caused by the proxy hop is gone.
+- The web player still uses the proxy for HDHub4u because that CDN sends no CORS headers to browsers.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+How it was verified:
+- Measured the same 8 MB range: direct 1.5-4.5 MB/s, through proxy about 1.0 MB/s.
+- Confirmed HDHub4u movie HLS master playlist, variant playlist and a media segment all return 200 with the app's headers, and TV MP4 returns 206 with byte ranges.
+- Mobile and TV debug and release builds completed successfully.
+---
+
+Date: Tue Nov 24 2026
+Area: HDHub4u movie playback
+
+Issue/Feature:
+"Parivarik Manuranjan" (and similar titles) failed in HDHub4u with "doesn't have this title" even though the title is present on the site. The page offers two player links: a "WATCH Online" link to playdrive.vip (a sealed HLS embed) and "PLAYER-2" to hdstream4u (the classic packed-JS player). The adapter only looked for the first "watch online" anchor, which pointed at playdrive.vip, and resolveWatchUrl (which expects a packed JW Player script) could not extract a stream from that page.
+
+What was changed and how it works now:
+- server/sources/hdhub4u.cjs now collects every WATCH ONLINE / player link on the post page and tries them in priority order (hdstream4u first, then playdrive). For playdrive it unseals the stream URL using the page's __PA_SEAL_KEY__ (repeating-key XOR over base64url, "pa!~" prefix), yielding a playable HLS URL on gothamnet.vip.
+- Added per-stream Referer support in the native player (PlaybackController) so gothamnet.vip (which requires a playdrive.vip Referer) and other referer-gated CDNs play correctly, with proxy fallback carrying the Referer too.
+- Web playback goes through the proxy for referer-gated streams (applyCorsDecision now honours a new requireReferer flag), injecting the correct Referer.
+- Verified "Parivarik Manuranjan" now resolves to an acek-cdn HLS stream and the API returns source=hdhub4u, type=hls.
+
+Files affected:
+- server/sources/hdhub4u.cjs
+- server/index.js
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+How it was verified:
+- resolveHdhub4u and /api/extract both return a playable hdhub4u HLS URL for tmdb 1493572.
+- resolvePlaydrive unseals the gothamnet.vip URL successfully.
+- Mobile and TV debug and release builds completed successfully.
+
+---
+
+Date: Tue Nov 24 2026
+Area: Video player - signed playback (all versions)
+
+Issue/Feature:
+Every playback used to need a second step before the first frame: the browser had to decide whether to proxy a stream and then build a proxy link, and native built a proxy URL for every stream. That extra step (and the extra authorization work behind it) is exactly the delay VidAuth avoids by handing the player a ready-to-play, pre-authorized manifest.
+
+What was changed and how it works now:
+- Added server/playback.cjs. Every successful /api/extract response now also includes videoId, manifestUrl, token and expiresAt in the same JSON as the stream metadata. manifestUrl is a signed /api/p/<videoId>/<file> path valid for 4 hours; the signature covers the CDN URL, expiry, Referer and stream type, so it cannot be edited. No extra request is needed before playback.
+- Added the /api/p/:videoId/:name route. It verifies the signature, then reuses the existing proxy engine. Playlists are answered with "public, max-age=30, s-maxage=30"; segments and MP4 ranges with "public, max-age=31536000, immutable". Child playlists and segments are re-signed on the fly, so HLS ladders spanning several hosts keep working. Byte ranges still return 206, which is what makes seeking instant.
+- Web (src/Pages/VideoPlayer.jsx): when the CDN needs our backend the signed manifest is the primary source; when the CDN is open the browser plays it directly for speed and the signed URL is kept as the last fallback candidate. Quality options are preserved because every candidate is signed too.
+- Native (WatchAllApi, Models, WatchAllRepository, PlaybackController): the extraction response now carries manifestUrl/videoId/token/expiresAt. Native still plays the CDN directly where ExoPlayer is accepted, and switches to the pre-signed manifest when the server says the CDN needs the backend or when the CDN is known to reject ExoPlayer (hakunaymatata/bcdnxw). The automatic retry after a playback error now uses the pre-signed URL instead of building an open proxy link, so recovery needs no new authorization call.
+- The old open /api/proxy route is unchanged, so older clients keep working.
+
+Files affected:
+- server/playback.cjs (new)
+- server/index.js
+- src/Pages/VideoPlayer.jsx
+- native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+How it was verified:
+- /api/extract for HDHub4u "Parivarik Manuranjan" (tmdb 1493572) returns videoId, manifestUrl, token and expiresAt; fetching the signed master playlist returns 200 with Cache-Control "public, max-age=30, s-maxage=30" and child URLs re-signed.
+- Fetching a signed .ts segment with Range returned 206 with Cache-Control "public, max-age=31536000, immutable" and the correct Content-Range.
+- HDHub4u TV episode (Dhindora S1E1) returns a signed r2.dev MP4; a ranged request returned 206 with the 1-year immutable header.
+- A tampered signature returned 403; the legacy /api/proxy route still returned 200.
+- npm run build completed; mobile and TV debug and release APKs built successfully.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The details pages rendered with a huge horizontal scroll (page width doubled) after the "More Like This" shelf was added, making the page look broken and drifted.
+
+What changed:
+`HomeRow.jsx` now constrains its header, scroll container and outer wrapper with `w-full max-w-full min-w-0 overflow-hidden`, so a `HomeRow` (including "More Like This") scrolls internally instead of stretching the whole page. The home page and both detail pages were re-checked for overflow.
+
+Files affected:
+- src/Components/HomeRow.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` and `/tv/1396` now report "OK no overflow"; home page also overflow-free.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The user asked to restore the details page UI to its pre-discovery look; the "More Like This" shelf added to the details pages was making the page feel drifted.
+
+What changed:
+Removed the `MoreLikeThis` component and its import from `src/Pages/Movies.jsx` and `src/Pages/TVShows.jsx`, so both detail pages render exactly as before. `HomeRow.jsx` was also restored to its original version. The `MoreLikeThis.jsx` component file is left in place but unused.
+
+Files affected:
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Components/HomeRow.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` renders with the original layout (only the pre-existing 8px backdrop overflow remains).
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The user wanted the "More Like This" section placed just below the starcast (Cast) section, matching the existing page design, without breaking layout.
+
+What changed:
+Rewrote `src/Components/MoreLikeThis.jsx` to render as a normal page section (matching the Cast header styling: `h2 text-xl font-bold`) with a width-constrained horizontal scroll (`w-full max-w-full min-w-0 overflow-x-auto`), instead of the home-page shelf chrome. Re-added it to `src/Pages/Movies.jsx` and `src/Pages/TVShows.jsx`, inserted directly below the Cast grid in the left column. The scroll container is constrained so it cannot push the page sideways.
+
+Files affected:
+- src/Components/MoreLikeThis.jsx
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` and `/tv/1396` both render "More Like This" immediately after "Cast", with no layout drift (only the pre-existing 8px backdrop overflow).
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The "More Like This" section needed the same scroll interaction as the home page (drag-to-scroll, shift+wheel, grab cursor, click-drag suppression).
+
+What changed:
+`MoreLikeThis.jsx` now renders through the shared `HomeRow` component, so it inherits all home-page scroll features. `HomeRow.jsx` was re-constrained (`w-full max-w-full min-w-0 overflow-hidden` on the header, scroll container and outer wrapper) so the row scrolls internally and never stretches the details page.
+
+Files affected:
+- src/Components/MoreLikeThis.jsx
+- src/Components/HomeRow.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` renders "More Like This" right after "Cast" with drag-scroll enabled; only the pre-existing 8px backdrop overflow remains.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The details page was expanding horizontally (page-level horizontal scroll) because the full-bleed backdrop and the wide scroll containers overflowed the viewport, and the cast cards carried extra whitespace.
+
+What changed:
+- Added `overflow-x-hidden` to the details page root container in `src/Pages/Movies.jsx` and `src/Pages/TVShows.jsx` so nothing can push the page sideways.
+- Removed the `max-w-[120px]` cap / centering from `src/Components/CastCard.jsx` so cast images fill their grid cells without extra gaps.
+
+Files affected:
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Components/CastCard.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` and `/tv/1396` now report `scrollWidth == clientWidth` (no horizontal scroll).
+
+---
+
+Date: 2026-11-27
+Area: Web playback / server selection (auto-traversal)
+
+Issue/Feature:
+Playing a title forced the user to pick a server from a modal first, and there was no feedback while servers were being checked. The user wanted "Play Now" to automatically try all servers one by one, showing which server is being checked, and only report failure if none work.
+
+What changed:
+- `src/Pages/VideoPlayer.jsx`: when the source is "auto" (the default for "Play Now"), the extraction now iterates the server list in priority order, calling `/api/extract` for each with an 8s per-source timeout, updating `loadingMessage` to "Checking {Server}…" for each attempt. The first source that returns a stream wins; if all fail, the player shows "No playable stream found". The last working source per title is remembered in localStorage and tried first on replay. Single-source/manual selection still uses the original single-extraction path.
+- `src/Pages/Movies.jsx` and `src/Pages/TVShows.jsx`: "Play Now" now navigates straight to the watch page (auto mode) instead of opening the server modal. A "Servers" button keeps manual server selection available.
+
+Files affected:
+- src/Pages/VideoPlayer.jsx
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/watch` traversed NetMirror → Server List 1 and started playback, with "Checking …" progress shown.
+
+---
+
+Date: 2026-11-27
+Area: Web playback / auto server traversal reliability
+
+Issue/Feature:
+The client-side server-by-server traversal was fragile: a per-source request could hang past its timeout, and several bugs (missing `lastError` declaration, `AUTO_ORDER` out of scope, dropped `onFatalPlaybackError` prop, missing `profileRef`) made the loop stall or crash the player.
+
+What changed:
+- `src/Pages/VideoPlayer.jsx`: auto mode now delegates the server walk to the backend `/api/extract?source=auto` chain (which already hedges fast sources and time-limits slow ones) with a 45s overall timeout. The loader cycles through real server names while it runs. On a codec/playback failure, the failing source is added to an `exclude` list and the chain is re-run so the next available server is tried. Manual/single-source selection is unchanged.
+- `server/index.js` + `server/sources/chain.cjs`: added an optional `exclude` query parameter (comma-separated source ids) to the auto chain so a previously failed source is skipped.
+- `src/Components/Player/usePlaybackEngine.js`: added `autoMode` so HLS media errors fail fast instead of looping in `recoverMediaError`.
+
+Files affected:
+- src/Pages/VideoPlayer.jsx
+- src/Components/Player/usePlaybackEngine.js
+- src/Components/Player/WatchPlayer.jsx
+- server/index.js
+- server/sources/chain.cjs
+
+Verified:
+- npm run build completed successfully.
+- Browser check: player UI loads with no console errors; `source=auto` returns a stream; on failure a second request with `&exclude=<source>` is issued, confirming the next-server retry works. "No playable stream found" appears only when no remaining server has a stream.
+
+---
+
+Date: 2026-11-27
+Area: Web playback / unsupported codec fallback
+
+Issue/Feature:
+Some streams failed during playback with "This Video format is not supported" (media error 4) and the player stayed on the failing server instead of continuing to a playable one, even in auto mode.
+
+What changed:
+- `src/Components/Player/usePlaybackEngine.js`: added an `autoMode` flag. In auto mode, HLS media-error recovery is skipped so an unsupported/decode error fails fast and propagates to `onFatalError` instead of spinning in `recoverMediaError`.
+- `src/Components/Player/WatchPlayer.jsx`: accepts and forwards `autoMode`.
+- `src/Pages/VideoPlayer.jsx`: passes `autoMode={sourceId === "auto"}`. Combined with the existing auto-mode retry in `handleFatalPlaybackError`, a codec failure now marks the current server as failed and tries the next server, showing "Playback failed. Trying next server…".
+
+Files affected:
+- src/Components/Player/usePlaybackEngine.js
+- src/Components/Player/WatchPlayer.jsx
+- src/Pages/VideoPlayer.jsx
+
+Verified:
+- npm run build completed successfully.
+
+---
+
+Date: 2026-11-27
+Area: Web playback / codec fallback
+
+Issue/Feature:
+Some streams failed during playback with "This Video format is not supported" (media error 4 / unsupported codec, e.g. HEVC on Chromium-based browsers like Brave) and the player stopped instead of trying another server.
+
+What changed:
+- `src/Pages/VideoPlayer.jsx`: in auto mode, a fatal playback error (unsupported/decode/media error) now marks the current server as failed and automatically retries the next server in the list, showing "Playback failed. Trying next server…". Only when every server has been exhausted does the player show "No playable stream found". Per-source 8s timeouts and the existing in-player format fallback (DASH→HLS→MP4) still apply.
+
+Files affected:
+- src/Pages/VideoPlayer.jsx
+
+Verified:
+- npm run build completed successfully.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+Reverted the last layout change (overflow-x-hidden + full-width cast images) back to the previous version at the user's request.
+
+What changed:
+Restored `overflow-x-hidden` removal and `CastCard.jsx` to the `max-w-[120px]` centered version.
+
+Files affected:
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Components/CastCard.jsx
+
+Verified:
+- npm run build completed successfully.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page (Cast section)
+
+Issue/Feature:
+The cast (starcast) cards rendered too large, especially on smaller viewports where the grid collapsed to only 3 columns.
+
+What changed:
+- Increased the cast grid density in `src/Pages/Movies.jsx` and `src/Pages/TVShows.jsx` to `grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8`.
+- Rewrote `src/Components/CastCard.jsx` to use a fixed 2:3 aspect-ratio image (capped at 120px wide), smaller text and `line-clamp`, so cards stay compact and consistent regardless of viewport.
+
+Files affected:
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Components/CastCard.jsx
+
+Verified:
+- npm run build completed successfully.
+- Browser check: `/movie/550/fight-club` cast grid now renders 6 columns of ~127px cards (8 on wide screens), down from 3 columns of ~274px on small screens.
+
+---
+
+Date: 2026-11-27
+Area: Web movie/TV details page
+
+Issue/Feature:
+The HomeRow-based "More Like This" (with drag-to-scroll) was not working correctly for the user, so it was reverted to the simpler constrained horizontal-scroll version. `HomeRow.jsx` was restored to its original.
+
+What changed:
+Reverted `MoreLikeThis.jsx` to the constrained-section version (plain `overflow-x-auto` container) and restored `HomeRow.jsx` to original.
+
+Files affected:
+- src/Components/MoreLikeThis.jsx
+- src/Components/HomeRow.jsx
+
+Verified:
+- npm run build completed successfully.
+
+---
+
+Date: 2026-11-27
+Area: Discovery & recommendation system ("Perfectly Curated")
+
+Issue/Feature:
+The app needed a hand-curated feeling home page across web, mobile and TV: industry/language verticals as shelves (not genres), full rows only, Bayesian scoring, MMR diversity, "More like this", local personalization, Continue Watching, analytics, catalogue coverage injection, and TMDB attribution — all on TMDB only at zero recurring cost.
+
+What changed:
+- Web: added `src/Services/discovery/` (TMDB cache with a 4-slot semaphore, scoring/MMR/guards/injection, availability ledger, taste profile, analytics, 15 shelf specs, composer, collection specs). `HomeRows.jsx` now renders composed rows; `HomePosterCard.jsx` shows rating + vote count and records availability on open; `MoreLikeThis.jsx` added to movie and TV detail pages; TMDB attribution added to the home footer.
+- Native core: added `com.watchall.core.discovery` (Scoring, TasteProfile, AvailabilityLedger, Analytics, DiscoveryComposer) with the 15 shelves, personal rows and `moreLikeThis`. Extended `MediaSummary`, `HomeRow` and `TmdbMediaDto` with vote count, popularity, origin country, collection id and release date; extended `TmdbClient` with trending-all, discover, upcoming, similar, recommendations and keywords. `WatchAllRepository.home()` now composes the discovery feed and `related()` uses the new pipeline; availability is recorded on details/watchlist open.
+- Native UI: mobile and TV home rows now carry the shelf emoji in their titles, cards show vote counts, and both home footers show the TMDB attribution.
+- Backed up the pre-change tree to `.backups/pre-discovery-20261127_125950/` with a `REVERT.txt`, and recorded assumptions in `DECISIONS.md`.
+
+Files affected:
+- src/Services/discovery/* (new)
+- src/Sections/HomeRows.jsx, src/Components/HomePosterCard.jsx, src/Components/MoreLikeThis.jsx (new)
+- src/Pages/Movies.jsx, src/Pages/TVShows.jsx
+- src/Services/homeRows.js, src/Services/mediaCards.js
+- native/core/src/main/java/com/watchall/core/discovery/* (new)
+- native/core/.../data/Models.kt, net/TmdbClient.kt, net/TmdbDtos.kt, repo/WatchAllRepository.kt, WatchAllGraph.kt
+- native/mobile/.../components/Common.kt, screens/HomeScreen.kt
+- native/tv/.../components/TvComponents.kt, screens/TvHomeScreen.kt
+- DECISIONS.md
+
+Verified:
+- npm run build completed successfully.
+- Native core compiled; mobile and TV debug and release APKs built successfully (`:mobile:assembleDebug`, `:tv:assembleDebug`, `:mobile:assembleRelease`, `:tv:assembleRelease`).
+- Backup archive created and revert instructions written.
+
+---
+
+Date: 2026-11-28
+Area: Stream sources / Movy extractor (web, mobile, TV)
+
+Issue/Feature:
+Add Movy as a new server alongside the existing ones, for both movies and TV shows, working like the other sources everywhere in the app.
+
+What changed:
+- `server/sources/movy.cjs` (new): implements Movy's two-step API (fetch a short-lived seed from api.wecollege.net, then fetch an encrypted source list from one of six agents and decrypt it with the site's own algorithm). Returns raw MP4/HLS candidates with quality labels, for movies (`tmdbId`) and TV (`type=tv`, `seasonId`, `episodeId`).
+- `server/index.js`: added `source=movy` (and alias `9`), its cached extraction route, and wired it into the auto chain. Also fixed signed playback URLs so they forward the signed `r` referer on `/api/p/...` requests — required by Movy's CDN and beneficial to other referer-gated sources.
+- `server/sources/chain.cjs`: Movy joins the fast tier of the auto chain (hedged with NetMirror and Netnaija), and can be excluded by the auto retry logic.
+- Web: added Movy to the source picker, URL parsing, source switching, display names and auto-order in `SourceSelectModal.jsx`, `VideoPlayer.jsx`, `Movies.jsx`, `TVShows.jsx`.
+- Native: added `MOVY` to `SourceList` plus name/alias/hint mappings in `Models.kt`, `UiText.kt`, mobile/TV source pickers and player screens.
+
+Files affected:
+- server/sources/movy.cjs (new), server/sources/chain.cjs, server/index.js
+- src/Components/SourceSelectModal.jsx, src/Pages/VideoPlayer.jsx, src/Pages/Movies.jsx, src/Pages/TVShows.jsx
+- native/core/.../data/Models.kt, util/UiText.kt
+- native/mobile/.../components/SourcePickerDialog.kt, screens/PlayerScreen.kt
+- native/tv/.../components/TvSourcePickerDialog.kt, screens/TvPlayerScreen.kt
+
+Verified:
+- Direct extractor test: movie 550 and TV 1396 both return 4 HLS candidates (up to 2160p).
+- `source=auto` now resolves to Movy when available.
+- Browser: `/movie/550/watch?source=movy` plays the signed HLS manifest (readyState 4, no console errors).
+- npm run build passed; mobile and TV debug APKs built successfully.
+
+---
+
+Date: 2026-11-28
+Area: Auto source order
+
+Issue/Feature:
+Movy was hedged in parallel with NetMirror and Netnaija in auto mode. The user wanted it tried first.
+
+What changed:
+`server/sources/chain.cjs`: auto mode now tries Movy on its own first (9s cap). Only if it returns no stream do NetMirror and Netnaija run as a hedged fallback, followed by the remaining sources as before. Excluding Movy (auto retry after a failed playback) skips straight to the fallback tier.
+
+Files affected:
+- server/sources/chain.cjs
+
+Verified:
+- `source=auto` resolves to Movy first.
+- `source=auto&exclude=movy` falls back to Netnaija correctly.
+
+---
+
+Date: 2026-11-28
+Area: Web player server list
+
+Issue/Feature:
+The in-player settings panel only listed Viduki named servers, Server List 2 and Server List 3. The user wanted every server available there for manual selection.
+
+What changed:
+- `src/Pages/VideoPlayer.jsx`: `sourceServers` now includes all sources grouped as "Other sources" (Movy, NetMirror, 4KHDHub, VixSrc, HDHub4u) alongside the existing lists. `switchServer` maps those display names to their source ids and re-navigates, so any of them can be selected at any time during playback.
+
+Files affected:
+- src/Pages/VideoPlayer.jsx
+
+Verified:
+- All sources appear in the player settings panel under STREAM SOURCE.
+- Clicking an entry re-navigates with the matching `?source=` parameter.
+- npm run build passed.
+
+---
+
+Date: 2026-11-28
+Area: Stream sources / VidRock extractor (web, mobile, TV)
+
+Issue/Feature:
+Add VidRock (vidrock.to) as a video source, first in auto mode, and available in the server lists everywhere.
+
+What changed:
+- `server/sources/vidrock.cjs` (new): reads VidRock's JSON API (`/api/movie/{tmdb}`, `/api/tv/{tmdb}/{s}/{e}`), decrypts each server's AES-256-GCM URL with the site's public client key, and returns raw HLS/MP4 candidates with name/language metadata.
+- `server/index.js`: added `source=vidrock` (alias `10`) with cached extract route, wired into the auto chain.
+- `server/sources/chain.cjs`: VidRock is now tried FIRST in auto mode (9s cap), then Movy, then the hedged fast tier. Excludable on retry.
+- Web: added VidRock to source picker, URL parsing, switching, display names, auto-order and the in-player settings list.
+- Native: added `VIDROCK` to `SourceList` with name/alias/hint mappings in `Models.kt`, `UiText.kt`, mobile/TV pickers and player screens.
+
+Files affected:
+- server/sources/vidrock.cjs (new), server/sources/chain.cjs, server/index.js
+- src/Components/SourceSelectModal.jsx, src/Pages/VideoPlayer.jsx, src/Pages/Movies.jsx, src/Pages/TVShows.jsx
+- native/core/.../data/Models.kt, util/UiText.kt
+- native/mobile/.../components/SourcePickerDialog.kt, screens/PlayerScreen.kt
+- native/tv/.../components/TvSourcePickerDialog.kt, screens/TvPlayerScreen.kt
+
+Verified:
+- Direct extract returns 5 HLS candidates for a movie and an episode.
+- `source=auto` resolves to VidRock; `exclude=vidrock` falls back to Movy.
+- Browser: auto mode plays the VidRock stream (readyState 4), top-right shows "Stream server: VidRock", and VidRock appears in the settings list.
+- npm run build and mobile/TV debug builds passed.
+
+---
+
+Date: 2026-11-28
+Area: Stream sources / VidRock server order
+
+Issue/Feature:
+VidRock seemed to pick a Hindi server instead of the server the VidRock site itself
+would play. The adapter was sorting the returned servers by resolution, which could
+promote a higher-quality Hindi server above VidRock's own default entry.
+
+What changed:
+- server/sources/vidrock.cjs: removed the resolution sort. VidRock's API order is now
+  kept exactly as returned, so the first entry is the same server the VidRock site
+  plays by default (the site itself uses index 0 unless a user has starred a server).
+  Language tags are now informational only and never influence which server is chosen;
+  the remaining servers are used purely as failover if the first one does not play.
+- No other code path applies the Hindi preference to VidRock. The Hindi-first logic is
+  exclusive to the Viduki (Server List 1) extraction branch.
+
+Files affected:
+- server/sources/vidrock.cjs
+
+Verified:
+- Compared the API order with our output for three titles: order now matches exactly
+  (Nova > Atlas > Astra > Lyra > Elara for Fight Club and Game of Thrones, previously
+  Lyra 720 was promoted to first).
+- The stream still plays through the proxy with the correct Referer/Origin, top-right
+  shows "Stream server: VidRock", and playback reaches readyState 4.
+- Game of Thrones S1E1 now starts on VidRock's default Nova (English) instead of a
+  Hindi server, with a single audio track and no forced language.
+
+---
+
+Date: 2026-11-28
+Area: Stream sources / VidRock proxy (web)
+
+Issue/Feature:
+After VidRock was switched to its site-default server order, some titles stalled on
+"buffering" and never reached playback. Root cause: VidRock's default server (Nova)
+serves a master playlist and variant playlists from extensionless URLs
+(vercetti.org/seg/...). Our proxy classified those as binary (kind="") because the
+URL has no .m3u8 suffix, so it streamed them raw. The browser then fetched their
+absolute segment URLs directly, and those 403 (vercetti.org requires Origin:
+https://vidrock.to), so playback stalled until failover eventually found a working
+server (or didn't).
+
+What changed:
+- server/index.js: handleProxy now content-sniffs extensionless responses. If the
+  fetched bytes are an HLS playlist (content-type contains mpegurl, or the body
+  starts with #EXTM3U), it is rewritten like a normal HLS playlist - its segment
+  URLs become signed proxy URLs that inject the correct Origin/Referer. Binary
+  responses are still served as before (with Range support), so progressive MP4
+  and seeking are unaffected. No double fetch: the single arraybuffer fetch is
+  reused.
+
+Files affected:
+- server/index.js
+
+Verified:
+- Child playlist for Fight Club (550) now returns proxied segment URLs instead of
+  absolute vercetti.org URLs.
+- Browser playback: readyState 4, t=7s, 0 failed requests, label "Stream server:
+  VidRock", no failover needed.
+- Server module loads cleanly.
+
+---
+
+Date: 2026-11-28
+Area: Web player quality switching (VidRock) - investigation reverted
+
+Issue/Feature:
+Investigated why selecting 1080p in the player settings did not visibly change the
+stream quality on VidRock. Several proxy/client experiments were attempted (Accept
+headers, cache-busting, sniff caching changes, alternative quality-switch APIs), but
+none produced a reliable improvement and one left playback unstable.
+
+What changed:
+- All changes made during this investigation were reverted. The code is back to the
+  working state from the previous task: the proxy's content-sniff rewrite, the
+  original signed-playback URLs (no cache-busting params), the original media cache
+  path, and the original HLS quality setter (hls.currentLevel).
+
+Files affected:
+- server/index.js, server/playback.cjs, src/Components/Player/usePlaybackEngine.js
+
+Verified:
+- Reverted state loads cleanly (server module loads OK).
+- Browser playback works again: readyState 4, playing, label "Stream server: VidRock".
+- Temporary probe files removed.
+
+---
+
+Date: 2026-12-05
+Area: Stream sources / VidRock server order
+
+Issue/Feature:
+Reverted the earlier "preserve the source's own order" change. The user wants the
+adapter to pick the best-quality server first again, rather than the first server
+returned by VidRock's API.
+
+What changed:
+- server/sources/vidrock.cjs: restored the resolution sort
+  candidates.sort((a, b) => b.quality - a.quality) and removed the comments that
+  explained the API-order behavior. The adapter now puts the highest-resolution
+  candidate first; remaining servers stay as failover targets.
+
+Files affected:
+- server/sources/vidrock.cjs
+
+Verified:
+- Code inspection confirms the sort is back in place and the doc comment is restored.
+- Backend restarted; module loads cleanly.
+- Note: the live VidRock API currently returns different server sets than during the
+  earlier investigation (e.g. Fight Club now returns only Nova with no detected
+  resolution), so the visible order cannot be demonstrated from the live data today.
+
+---
+
+Date: 2026-12-05
+Area: Mobile / TV - VidRock source verification and release APKs
+
+Issue/Feature:
+User asked to confirm all VidRock source changes are present in the mobile and TV
+apps too, and to refresh the release APKs.
+
+What changed:
+- No new source-code changes were needed. Verified the existing native wiring is
+  intact across both apps: SourceList.VIDROCK (Models.kt), name/alias/hint mappings
+  (UiText.kt), and source-picker/player hints in mobile and TV screens.
+- The auto chain (server/sources/chain.cjs) tries VidRock first, and the VidRock
+  adapter sorts candidates by resolution (best quality first). Both live in the
+  shared backend, so mobile and TV inherit them automatically.
+- Rebuilt both release APKs from the current source.
+
+Files affected:
+- native/mobile/build/outputs/apk/release/mobile-release.apk (rebuilt)
+- native/tv/build/outputs/apk/release/tv-release.apk (rebuilt)
+
+Verified:
+- Native grep confirms VIDROCK wiring in core, mobile and TV source files.
+- gradlew :mobile:assembleRelease :tv:assembleRelease --offline -> BUILD SUCCESSFUL.
+- APK timestamps updated to 2026-12-05 (mobile 2.84 MB, TV 2.73 MB).
+
+---
+
+Date: 2026-12-06
+Area: Mobile and TV player - auto-play and failover parity with web
+
+Issue/Feature:
+The Android app did not behave like the web player. Play Now opened a server
+picker instead of starting, it began on Server List 1 rather than auto mode, and
+a failed stream stopped instead of walking to the next provider. The top-right
+player label showed the requested list ("Auto (Fastest)") rather than the source
+that was actually playing.
+
+What changed:
+- Play Now now starts immediately in Auto mode, exactly like the web player.
+  The in-player source sheet still lists every list and every Server List 1
+  server, so switching is unchanged.
+- Auto mode now passes the sources that already failed to the backend as
+  "exclude", and runs the chain again when a stream cannot be decoded or stops.
+  It only shows "No playable stream found" after every source has been tried.
+- While auto mode works, the loading screen cycles through "Checking VidRock…",
+  "Checking Movy…", and so on, so the user can see which server is being tried.
+- The player header now shows the concrete source that is playing, such as
+  "VidRock" or "Server List 1 · Claire", instead of the requested list name.
+- The stream response now carries the resolved source name, which is what makes
+  the exclusion and the header label possible.
+- Home feed: TMDB requests are capped at four at a time (matching the web
+  discovery layer) so a cold start does not lose shelves to rate limiting. If
+  discovery still returns fewer than three rows, the app falls back to the
+  curated rows so the home screen is never just a hero image.
+- The built-in server address was pointing at a deployment that now returns
+  HTTP 402 (payment required). It now points at the working deployment
+  https://watchall-app.vercel.app. The newest sources (VidRock/Movy) still need
+  the local or current backend; the address can be changed in Settings.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+- native/core/src/main/java/com/watchall/core/net/TmdbClient.kt
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/Models.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/WatchAllMobileApp.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/Models.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- native/local.properties (default API address)
+- native/mobile/build/outputs/apk/release/mobile-release.apk (rebuilt)
+- native/tv/build/outputs/apk/release/tv-release.apk (rebuilt)
+
+Verified:
+- gradlew :core:compileDebugKotlin :mobile:compileDebugKotlin
+  :tv:compileDebugKotlin --offline -> BUILD SUCCESSFUL.
+- gradlew :mobile:assembleRelease :tv:assembleRelease --offline -> BUILD
+  SUCCESSFUL.
+- Local backend auto check returns source=vidrock; adding exclude=vidrock
+  returns source=movy, confirming the failover parameter works.
+- Release APKs rebuilt on 2026-12-06 (mobile 2.98 MB, TV 2.87 MB).
+
+Follow-up to the 2026-12-06 entry (same day):
+- Hardened the auto failover so it can never loop. Previously, when the
+  backend ignored the "exclude" hint and returned the same source again, the
+  app removed that source from its failure list on success and would then
+  retry it forever. It now keeps the failure recorded, so the second failure
+  shows the normal "No playable stream found" message instead of spinning.
+- Auto fallback source names are normalised to lower case before comparing,
+  so "VidRock" and "vidrock" are treated as the same provider.
+- Removed a dead branch in the Server List 1 failover that could never run
+  (it only executed when no server was active, which cannot happen on a
+  playback failure). No behaviour change; it removes two compiler warnings.
+- Rebuilt both release APKs after the fix:
+  mobile-release.apk (2,976,770 bytes, 2026-12-06 00:21) and
+  tv-release.apk (2,867,094 bytes, 2026-12-06 00:24).
+- Verified the compiled release class no longer calls the set removal and does
+  contain the new lower-case comparison, so the APKs really include the fix.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Stream sources / Vidly extractor (web, mobile, TV)
+
+Feature:
+Add Vidly (vidly.pro) as a new video source in web, mobile and TV, plus in auto mode.
+
+What changed and how it works now:
+- server/sources/vidly.cjs (new): fetches the Vidly watch page (/movie/{tmdb}
+  or /tv/{tmdb}/{season}/{episode}), reads the signed page token embedded in
+  the HTML, calls vidly.pro's /api/sources endpoint, and decrypts the "v1."
+  payload using the site's own keystream routine. It returns the default
+  provider's streams first (Edge HLS up to 1080p with embedded multi-language
+  audio/subtitles, and Edge 4K as a manual-only fallback), then collects
+  Vidly's listed backup providers in parallel for a short 2.5 second window
+  so the player can fail over between servers. Prism streams are skipped for
+  the proxy path because they reject requests that carry a Vidly Referer.
+  All streams are marked as needing the Vidly Referer, so they play through
+  our signed playback proxy, which injects the correct Referer/Origin and
+  signs every child playlist and segment. Missing titles return no streams,
+  so the backend answers 404 instead of a broken player.
+- server/sources/chain.cjs: Vidly is tried after VidRock and Movy in auto mode
+  (12 second cap) and can be excluded on retry.
+- server/index.js: added source=vidly (alias 11) with 3-minute extraction
+  caching, CORS/referer decision and friendly error messages, and wired Vidly
+  into the auto chain.
+- Web: added Vidly to the source picker, watch URL parsing (?source=vidly or
+  ?source=11), source switching, display names, auto-order progress ticker,
+  failover exclusion list and the in-player server list.
+- Native core: added SourceList.VIDLY (aliases vidly/11), display/error text
+  mappings, Vidly in the auto chain, and updated the auto hint.
+- Mobile and TV: added the Vidly option and hint to the source pickers and
+  player source sheets; both release APKs were rebuilt.
+
+Files affected:
+- server/sources/vidly.cjs (new)
+- server/sources/chain.cjs
+- server/index.js
+- src/Components/SourceSelectModal.jsx
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Pages/VideoPlayer.jsx
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/util/UiText.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/components/SourcePickerDialog.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/components/TvSourcePickerDialog.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- native/mobile/build/outputs/apk/release/mobile-release.apk (rebuilt)
+- native/tv/build/outputs/apk/release/tv-release.apk (rebuilt)
+
+Verified:
+- Local backend /api/extract?tmdb=550&type=movie&source=vidly returned 200
+  with source=vidly, forceProxy=true and several signed HLS candidates;
+  following the signed master -> child playlist -> segment returned 200/206
+  with valid MPEG-TS bytes and long cache headers.
+- TV test (tmdb=1399, season 1, episode 1) returned 200 with HLS candidates;
+  alias source=11 works; bad title 999999999 returned 404 with the friendly
+  Vidly message.
+- Auto chain with exclude=vidrock,movy resolved to Vidly; adding vidly to the
+  exclude list skipped it and fell through to Netnaija.
+- Web production build (npm run build) succeeded.
+- Native debug compile for core/mobile/tv succeeded; release build
+  (:mobile:assembleRelease :tv:assembleRelease --offline) succeeded.
+- Rebuilt APKs: mobile-release.apk (2,976,770 bytes, 2026-12-30 19:22) and
+  tv-release.apk (2,867,094 bytes, 2026-12-30 19:25); both APK dex files
+  contain the Vidly/vidly strings.
+- Note: during testing, Vidly's Ember backup provider returned HTTP 403 from
+  its own upstream proxy for segments; the default Edge stream works and the
+  player simply moves to the next candidate if a backup server fails.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Stream sources / Vidly audio-language server selection
+
+Issue:
+For some movies (for example Hanuman Ansh, TMDB 1709391), Vidly's default Edge
+server only had Gujarati, Kannada, Malayalam, Tamil and Telugu audio tracks, so
+the player started in Gujarati even though other Vidly servers offered Hindi
+and English audio.
+
+What changed and how it works now:
+- server/sources/vidly.cjs: every Vidly provider is now checked for its audio
+  languages. HLS master playlists are fetched in parallel (with a short timeout)
+  to read their audio-track languages, and stream labels/language fields are
+  also parsed for providers that return separate files per language. Providers
+  are ranked by their available audio: Hindi + English first, then Hindi only,
+  then English only, then everything else. The default provider still wins
+  whenever it is tied for the best audio set, because equal ranks keep Vidly's
+  original server order. Within a provider, streams that contain Hindi are
+  ordered before streams that only contain English or other languages.
+- Prism (which has separate Hindi and English MP4 files and rejects any Referer
+  header) is now included in the fallback set. Its streams are marked as
+  no-referer, and server/playback.cjs signs those stream URLs without the
+  Referer parameter while keeping the Referer on streams that need it.
+- server/index.js: signed playback requests that have no Referer (the
+  no-referer Prism entries) no longer receive the generic viduki.net default
+  Referer/Origin headers, so the CDN accepts them. Requests that do have a
+  Referer still receive it as before.
+- Web, mobile and TV need no extra code changes for this ordering because they
+  all play the backend's first stream/candidate order.
+
+Files affected:
+- server/sources/vidly.cjs
+- server/playback.cjs
+- server/index.js
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- /api/extract?tmdb=1709391&type=movie&source=vidly now returns the Hindi
+  1080p Prism stream first (Hindi + English provider) instead of the default
+  Edge Gujarati-only stream; Hindi 720p/480p/360p and English streams follow as
+  fallbacks.
+- /api/extract?tmdb=550&type=movie&source=vidly now prefers Prism's Hindi
+  1080p stream because the default Edge server only had English (plus other
+  non-Indian languages), while Prism has Hindi and English.
+- /api/extract?tmdb=1399&type=tv&season=1&episode=1&source=vidly keeps the
+  default Edge HLS stream first because its master already contains both Hindi
+  and English audio tracks.
+- Followed the selected Prism signed playback URL through the local proxy:
+  HTTP 206 video/mp4 with valid MP4 bytes (no 429). Followed the signed Edge
+  fallback URL: HTTP 200 HLS master playlist. Node syntax checks passed for all
+  three modified server files.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Stream sources / Vidly quality and subtitle options
+
+Issue:
+After Vidly started preferring Prism's Hindi MP4 stream, the player no longer
+showed the quality picker options or subtitle tracks. Prism serves separate MP4
+files per resolution instead of an HLS master with quality levels, and the
+Vidly adapter was returning an empty stream list and dropping captions for
+no-referer Prism streams.
+
+What changed and how it works now:
+- server/sources/vidly.cjs: the selected provider's subtitle metadata is now
+  read even when the provider is a no-referer provider, so Prism's Arabic,
+  Bengali, English, Filipino, Hindi and Urdu subtitles are returned to the
+  player again. For MP4 providers, the other resolutions of the selected
+  audio language are returned in the `streams` list (for example Hindi 1080p,
+  720p, 480p and 360p) so the quality picker can switch resolutions without
+  switching languages. HLS providers keep their built-in quality ladder.
+- src/Pages/VideoPlayer.jsx: when the backend proxy is active, the quality
+  stream list now uses the same pre-signed playback URLs as the candidate list,
+  so choosing a quality actually switches to the matching stream instead of
+  failing to find it.
+
+Files affected:
+- server/sources/vidly.cjs
+- src/Pages/VideoPlayer.jsx
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- /api/extract?tmdb=1709391&type=movie&source=vidly returns 4 Hindi MP4
+  quality streams (1080p, 720p, 480p, 360p), 6 subtitle tracks, and the signed
+  URLs match the candidate list.
+- Each quality URL returned HTTP 206 video/mp4 through the local proxy; the
+  Arabic subtitle URL returned HTTP 200 through the proxy with valid SRT text.
+- /api/extract?tmdb=550&type=movie&source=vidly returns the Hindi 1080p and
+  480p quality streams plus 16 subtitle tracks; tmdb=1399 episode still plays
+  the default Edge HLS stream as before.
+- npm run build succeeded; node --check server/sources/vidly.cjs passed.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Video player / Initial Auto quality mode
+
+Feature:
+Playback now starts in Auto quality mode so the stream can settle smoothly
+before the viewer decides to lock a resolution. Viewers can still open the
+quality menu and choose any available quality at any time, or switch back to
+Auto.
+
+What changed and how it works now:
+- src/Components/Player/usePlaybackEngine.js: the player now tracks whether
+  the viewer picked a quality manually. On a new source or failover it resets
+  to Auto. Progressive MP4 streams still list every available resolution in
+  the quality menu, but the initial status reports Auto and plays the default
+  (first/best) stream. Choosing a resolution switches to the matching stream
+  while keeping the current position; choosing Auto returns to the default
+  stream. HLS and DASH already start in adaptive Auto mode and continue to do
+  so, with manual quality selection working as before.
+
+Files affected:
+- src/Components/Player/usePlaybackEngine.js
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded after the player changes.
+- Confirmed the quality menu still shows the available resolutions and uses
+  Auto when the reported quality is -1; MP4 manual selection maps to the
+  matching signed stream, and source changes/failover reset back to Auto.
+- The native Android/TV playback controller already started with manual
+  quality disabled (Auto), so no native rebuild was required for this web
+  change.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Server selection UI / Generic server aliases
+
+Issue:
+The details pages had a separate Servers button and popup, while the player
+settings menu exposed internal parent provider names and dynamic sub-server
+names such as Chris and Wesker. The browser URL also exposed real source names
+such as vidly, movy and netmirror. The server list was grouped and cluttered,
+and the currently playing server was not pinned to the top.
+
+What changed and how it works now:
+- Removed the Servers button and SourceSelectModal wiring from the movie
+  details page. The matching TV details page received the same cleanup so web
+  movie and TV navigation stay consistent. Play Now still starts playback
+  normally.
+- Added one central parent-server registry in
+  src/Components/Player/playerUtils.js. The ten parent servers are now shown
+  only as Server 1 through Server 10, with generic URL aliases server1 through
+  server10. The registry also maps old numeric codes, old source names and old
+  Server List labels back to the same internal extraction source, so existing
+  links and saved behavior keep working.
+- New player URLs use the generic alias, for example ?source=server6 instead
+  of ?source=vidly. Old URLs are automatically replaced in the address bar
+  with the matching generic alias without changing the title, season or
+  episode parameters.
+- The player no longer fetches or renders the /api/servers sub-server list in
+  the settings menu. Chris, Wesker and other internal sub-server names no
+  longer appear as selectable rows. The backend extraction and failover logic
+  remains intact; only the web UI and page URL are genericized.
+- The active server is now stored as the canonical parent source id. The
+  settings menu sorts that parent server to the top dynamically, marks it with
+  a check, and keeps the remaining servers in stable Server 1...10 order.
+  Group headings, sub-server language tags and MP4 tags were removed from the
+  server rows to reduce clutter.
+- The top player chip, playback-information panel, loading messages, switch
+  notices and backend error text now use generic Server N labels. A text
+  sanitizer rewrites known provider names in displayed error messages.
+- SourceSelectModal was also converted to generic labels/aliases even though
+  it is no longer opened from the movie or TV details pages.
+
+Files affected:
+- src/Components/Player/playerUtils.js
+- src/Pages/VideoPlayer.jsx
+- src/Components/Player/PlayerSettings.jsx
+- src/Components/Player/WatchPlayer.jsx
+- src/Pages/Movies.jsx
+- src/Pages/TVShows.jsx
+- src/Components/SourceSelectModal.jsx
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded after the server UI and URL changes.
+- A standalone mapping check passed for all new server1...server10 aliases,
+  legacy numeric codes 0...11, legacy provider names, and unknown values
+  falling back to Auto.
+- Browser check on /movie/550/fight-club confirmed the details page shows
+  Play Now, Trailer and Watchlist but no Servers button.
+- Opening /movie/550/watch?source=vidly rewrote the address bar to
+  ?source=server6. The player chip and playback information showed Server 6,
+  and the settings server list showed Server 6 first and active, followed by
+  Server 1...Server 10 with no Chris/Wesker or provider names.
+- Selecting Server 7 changed the address bar to ?source=server7 and showed
+  the generic loading/error copy. Returning to Server 6 restored playback and
+  pinned Server 6 to the top again.
+- Browser check on /tv/1399 confirmed the TV details page also has no Servers
+  button while Play Now and season/episode controls remain available.
+
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Native Android mobile + TV / Server parity and Continue Watching resume
+
+Feature/request:
+The web server decluttering, generic Server N labels, Auto priority order, and
+exact-server Continue Watching behavior were synced to the native Android
+mobile and TV apps.
+
+What changed and how it works now:
+- SourceList now uses the same generic parent-server model as web: Server 1
+  through Server 10 with internal aliases server1 through server10. The real
+  provider ids remain only in the API/extraction layer. Legacy numeric codes,
+  old provider ids and old "Server List" labels still map correctly.
+- Added a shared native Auto order matching web: Vidly/Server 6 first, then
+  VidRock/Server 5, Viduki/Server 1, Vidnest/Server 2, then the remaining
+  parent servers. The native player now walks that order itself for Auto mode
+  instead of depending only on the shorter backend auto chain.
+- ResumeEntry now stores the canonical parent source id. Continue Watching
+  opens the exact server that was playing when progress was saved. If that
+  server fails during extraction or playback, the ViewModel automatically
+  advances through the canonical fallback order. Manual server selection from
+  the player still behaves as an explicit manual choice.
+- PlayerUiState now tracks the active parent SourceList. Player chrome and
+  notices use generic Server N labels; internal sub-server names such as
+  Chris/Wesker are no longer appended or shown.
+- Mobile and TV player source sheets no longer render the dynamic
+  /api/servers sub-server list. They show an Auto row, a highlighted Playing
+  group for the active parent server, a separator, and an Other Servers group
+  with the remaining generic rows.
+- The TV Home hero and TV details Play actions now start playback directly,
+  matching web and mobile; the pre-play TV server picker dialog is no longer
+  shown. The picker components were also updated to generic labels/order in
+  case they are reused.
+- Native settings copy that still said "Server List 1/2" was updated to
+  Server 1/2 and generic descriptions. UiText sanitization now rewrites old
+  Server List/provider/sub-server names in backend error messages.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/util/UiText.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/components/SourcePickerDialog.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/SettingsScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/components/TvSourcePickerDialog.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvHomeScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvDetailsScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvSettingsScreen.kt
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- With Android Studio's bundled JBR as JAVA_HOME,
+  :core:compileDebugKotlin, :mobile:compileDebugKotlin and
+  :tv:compileDebugKotlin all completed successfully.
+- Release packaging succeeded with :mobile:assembleRelease and
+  :tv:assembleRelease. The rebuilt artifacts are:
+  native/mobile/build/outputs/apk/release/mobile-release.apk
+  (2,976,770 bytes, 2026-12-31 00:43) and
+  native/tv/build/outputs/apk/release/tv-release.apk
+  (2,867,094 bytes, 2026-12-31 00:40).
+- A source/resource search found no user-visible provider or sub-server names
+  in native Compose/XML UI strings; remaining real names are internal API ids,
+  sanitizer mappings, or code comments.
+
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Player options mega-menu, Auto quality label, Next episode
+
+Feature/request:
+The player options menu was simplified into a two-level mega menu across web,
+mobile and TV. The top level now contains only Quality, Audio, Subtitles and
+Servers. Each row shows its current value, and opening a row slides its detailed
+options in from the right. Playback speed was removed from the visible options.
+Auto quality now shows the actual quality currently playing. When a TV episode
+ends, the ended screen offers a direct Next episode action.
+
+What changed and how it works now:
+- Web PlayerSettings was rewritten with internal menu navigation. The main
+  Options panel shows only Quality, Audio, Subtitles and Servers, each with the
+  current selection/value on the right and a chevron. Submenus slide in with a
+  back control. The old playback-speed section, caption-size section, playback
+  information grid and keyboard-shortcut link were removed from the options
+  panel.
+- The web Quality main row and Quality submenu now show the active resolution
+  even while quality mode is Auto. The playback engine records the rendered
+  video height, so an Auto stream can display "Auto · 1080p" on the main row and
+  "Playing 1080p" inside the Quality submenu.
+- Web VideoPlayer now calculates the next TV episode from the loaded TMDB
+  season list. It advances within the current season and, at a season finale,
+  moves to episode 1 of the next available season. The ended screen shows a
+  primary Next episode button that navigates with the current source alias and
+  new season/episode parameters.
+- Android core added a NextEpisode model and PlayerUiState.nextEpisode.
+  PlayerViewModel loads the next episode from TMDB season metadata, builds the
+  next PlayerRequest, and preserves the currently active source. Mobile and TV
+  player screens show a Next episode button on the ended state; the app overlay
+  replaces the current player with the next-episode request.
+- Mobile and TV Compose player sheets were reworked into the same main-menu
+  pattern: four rows with current values, followed by Quality/Audio/Subtitles/
+  Servers detail panels. The native Quality panel also shows the active
+  resolution for Auto playback. The visible Speed action and Speed menu panel
+  were removed from both mobile and TV player controls.
+- Native server detail panels retain the Playing/Other Servers grouping and
+  generic Server N labels from the previous change.
+
+Files affected:
+- src/Components/Player/PlayerSettings.jsx
+- src/Components/Player/WatchPlayer.jsx
+- src/Components/Player/usePlaybackEngine.js
+- src/Components/Player/player.css
+- src/Pages/VideoPlayer.jsx
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/WatchAllMobileApp.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/TvApp.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded after the web mega-menu and active-quality changes.
+- Browser check on the web player confirmed the main Options menu contains
+  exactly Quality, Audio, Subtitles and Servers; no Speed, playback information
+  or keyboard-shortcut row remains. The Quality main row displayed
+  "Auto · 1080p" and the Quality submenu displayed "Playing 1080p" plus the
+  manual quality list.
+- Android :core, :mobile and :tv debug Kotlin compilation succeeded.
+- Debug and release APK builds succeeded with
+  :mobile:assembleDebug, :tv:assembleDebug, :mobile:assembleRelease and
+  :tv:assembleRelease. Final artifacts:
+  mobile-debug.apk 24,750,982 bytes at 2026-12-31 10:00,
+  tv-debug.apk 24,867,902 bytes at 2026-12-31 10:00,
+  mobile-release.apk 2,976,770 bytes at 2026-12-31 10:08,
+  tv-release.apk 2,867,094 bytes at 2026-12-31 10:10.
+
+
+================================================================================
+Date: Wed Dec 30 2026
+Area: Auto server order, Continue Watching resume server, Player server grouping
+
+Feature/request:
+Auto mode needed a fixed priority order: Vidly first, VidRock second, then the
+Viduki/Vidnest parent servers, followed by the remaining servers. Continue
+Watching also needed to return to the exact parent server used previously, and
+only fall back through the ordered server list if that saved server failed.
+The player settings server list additionally needed separate "Playing" and
+"Other Servers" containers with a separator around the active server.
+
+What changed and how it works now:
+- Added a shared AUTO_SERVER_ORDER list in
+  src/Components/Player/playerUtils.js:
+  Vidly -> VidRock -> Viduki -> Vidnest -> NetNaija -> Movy -> NetMirror ->
+  4KHDHub -> HDHub4u -> VixSrc.
+- src/Pages/VideoPlayer.jsx now walks that order directly for web Auto mode
+  instead of relying only on the backend's shorter provider chain. Each source
+  uses a provider-appropriate extraction timeout, and playback failures still
+  add the failed source to the Auto exclusion set before the next retry.
+- Resume records now store the canonical parent server id. WatchPlayer updates
+  the resume record as soon as the active server is known and again with the
+  playback position, so the last working server is not lost if the viewer
+  leaves before the next periodic save.
+- When a viewer opens Continue Watching or a saved watch URL without an
+  explicit server, VideoPlayer starts on the saved server. If that server's
+  extraction or playback fails, the player automatically advances through the
+  canonical Auto order, updates the generic ?source=serverN URL, and continues
+  until a working server is found or all options are exhausted. Manually
+  choosing a server from the menu still behaves as an explicit manual choice.
+- src/Sections/HomeRows.jsx now reads the saved server and includes its generic
+  alias in Continue Watching links. The Continue Watching row was also extended
+  to understand TV resume keys (tv-<id>-s<season>e<episode>), fetch TV details,
+  and link back with the correct season, episode and saved server.
+- src/Components/Player/PlayerSettings.jsx now renders the active server in a
+  highlighted "Playing" group and all remaining servers in a separate
+  "Other Servers" group. The active row remains marked with a check and uses
+  the generic serverN data alias.
+- src/Components/Player/player.css adds the highlighted Playing container,
+  group headings, spacing and the separator above Other Servers.
+
+Files affected:
+- src/Components/Player/playerUtils.js
+- src/Pages/VideoPlayer.jsx
+- src/Components/Player/WatchPlayer.jsx
+- src/Components/Player/PlayerSettings.jsx
+- src/Components/Player/player.css
+- src/Sections/HomeRows.jsx
+- docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded.
+- ESLint on the changed player/home files completed without errors or warnings
+  after the final hook-dependency cleanup.
+- Browser test with a saved Vidly movie resume record opened
+  /movie/1709391/watch without a source parameter, rewrote the URL to
+  ?source=server6, requested source=vidly, resumed playback, and showed
+  Server 6 in the player chip and Playing group.
+- The settings menu showed one highlighted Playing row (Server 6) and the
+  remaining nine rows under Other Servers with a separator and generic
+  server1...server10 data aliases.
+- Browser test with a saved NetMirror resume record for tmdb=550 requested
+  source=netmirror first; after its 502 failure the player automatically
+  requested source=vidly, rewrote the URL to ?source=server6, and updated the
+  saved resume server to vidly.
+- Browser test for ?source=auto on tmdb=550 observed the ordered requests
+  source=vidly then source=vidrock, matching the new priority.
+- Homepage Continue Watching rendered a TV resume card for Game of Thrones
+  linking to /tv/1399/watch?season=1&episode=1&source=server5 and movie cards
+  with their saved generic server aliases. Opening the TV link requested
+  source=vidrock and showed Server 5.
+- Temporary browser resume records created during verification were removed.
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Stream playback (web, Android mobile, Android TV) and streaming proxy
+Issue/Feature:
+Vidly streams that do not need a Referer were still forced through the WatchAll
+proxy, and the proxy buffered whole HLS segments before forwarding them. This
+added an unnecessary server hop and extra latency to playback. High-resolution
+playback was also artificially capped on capable displays, and Android direct
+playback needed better header handling and proxy failover.
+
+What changed:
+- Vidly extraction now marks no-referer streams as not requiring a Referer, so
+  the CORS check can allow direct playback when the CDN supports it. Referer-
+  gated streams still go through the signed proxy.
+- Web direct playback keeps the direct CDN source first and keeps signed proxy
+  URLs as fallback candidates if the direct source fails.
+- Android mobile and TV now prefer the direct CDN URL first. They send the
+  correct Referer/Origin for referer-gated streams, omit Referer/Origin for
+  no-referer streams (which return 429 if a Referer is sent), and automatically
+  retry through the signed backend URL if direct playback fails.
+- The proxy now streams HLS/media segments progressively instead of buffering a
+  whole segment in memory first, and the 6-segment playlist prefetch was removed.
+- Web HLS and Android Auto quality no longer cap capable phones, tablets or TVs
+  to low resolutions. Only genuinely low-power/low-tier devices keep the 1080p
+  (web) or 720p (Android) safety cap; high-resolution and 4K displays can use
+  higher streams.
+- Existing Auto order, generic server labels, audio preference order, resume
+  behavior and server fallback are unchanged. Fix 4 (quality/provider ranking)
+  was intentionally not changed.
+
+Files affected:
+server/sources/vidly.cjs
+server/index.js
+src/Pages/VideoPlayer.jsx
+src/Components/Player/playerUtils.js
+src/Components/Player/usePlaybackEngine.js
+native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+native/core/src/main/java/com/watchall/core/data/Models.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded; ESLint on the changed web player files passed.
+- Backend extraction for tmdb=1709391 via Vidly returned forceProxy=false with
+  CORS ok=true, and the signed playback URL returned 206 Partial Content with a
+  1 KB Range request.
+- Kotlin compilation for core, mobile and TV succeeded.
+- Rebuilt debug and release APKs:
+  native/mobile/build/outputs/apk/debug/mobile-debug.apk
+  native/mobile/build/outputs/apk/release/mobile-release.apk
+  native/tv/build/outputs/apk/debug/tv-debug.apk
+  native/tv/build/outputs/apk/release/tv-release.apk
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web player / captions position and caption size options
+Issue/Feature:
+Captions were hidden behind the bottom player controls when they were visible,
+and the Subtitles menu did not expose the caption size setting.
+
+What changed:
+- The web player now renders active subtitle cues in a dedicated caption overlay
+  (native captions remain active on iOS where video fullscreen uses the system
+  player). Native cue rendering is hidden on other platforms so only one set of
+  captions is shown.
+- Captions sit 20px above the bottom edge when controls are hidden. When the
+  navigation controls are visible, the overlay smoothly moves upward (320ms
+  transform transition) to sit 16px above the bottom control panel. The panel
+  height is measured and updated on resize/fullscreen changes.
+- The Subtitles panel now has a "Caption Size" group at the very top, styled
+  like the Playing server group, with Small, Default, Large and Extra Large
+  options. The selected size is applied to captions and saved in local storage.
+- `CAPTION_SIZES` is shared between the settings UI and the player announcement.
+
+Files affected:
+src/Components/Player/WatchPlayer.jsx
+src/Components/Player/PlayerSettings.jsx
+src/Components/Player/playerUtils.js
+src/Components/Player/player.css
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded; ESLint on changed player files passed.
+- Browser check opened the Subtitles panel: the Caption Size group rendered at
+  the top with Default selected, and choosing Large updated the caption font to
+  ~20.5px and saved the setting.
+- Browser layout check with controls visible measured a 16px gap between the
+  caption overlay and the bottom controls panel, with a 0.32s transform
+  transition; hiding controls returned the lift to 0px (20px bottom margin).
+- Reset the caption size back to Default and stopped the temporary dev servers.
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web player / caption spacing and size scale update
+Issue/Feature:
+The default caption bottom margin and caption size scale were adjusted.
+
+What changed:
+- Default caption position now sits 30px above the bottom edge; when controls are
+  visible, captions still lift smoothly to 16px above the controls panel.
+- Caption sizes were rescaled so Default matches the previous Extra Large size
+  (1.55em): Small 1.27em, Default 1.55em, Large 1.98em, Extra Large 2.4em.
+- Native iOS captions also inherit the new default 1.55em size.
+
+Files affected:
+src/Components/Player/WatchPlayer.jsx
+src/Components/Player/player.css
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- npm run build succeeded; ESLint on WatchPlayer.jsx passed.
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Android mobile and Android TV players / caption position and caption size
+Issue/Feature:
+The web caption improvements (control-aware caption position and Caption Size
+options) were not yet present in the Android mobile and TV apps. Both native
+players used Media3's default subtitle view with no size menu and no movement
+when the player controls appeared.
+
+What changed:
+- Added shared caption settings in the core module: Small, Default, Large and
+  Extra Large sizes using the same proportions as the web player, plus a
+  persistent saved preference. Default keeps Media3's normal caption size and
+  the other sizes scale from it.
+- Mobile and TV players now keep captions 30dp above the bottom edge by default.
+  When the controls are visible, captions smoothly animate upward to sit 16dp
+  above the measured bottom controls panel, and smoothly return to the default
+  position when the controls hide. The animation runs for 320ms.
+- The Subtitles panel in both apps now starts with a "Caption Size" heading
+  styled like the "Playing" server group, followed by the four size choices.
+  Selecting a size updates captions immediately, keeps the panel open, and
+  saves the choice for future playback.
+- Caption bottom padding is recalculated whenever the subtitle view changes
+  size, so rotation and different screen sizes keep the 30dp margin.
+- Embedded subtitle font sizes are ignored so the selected caption size is
+  always respected.
+
+Files affected:
+native/core/src/main/java/com/watchall/core/playback/CaptionSupport.kt
+native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Core, mobile and TV Kotlin compilation succeeded.
+- Rebuilt debug and release APKs successfully:
+  native/mobile/build/outputs/apk/debug/mobile-debug.apk
+  native/mobile/build/outputs/apk/release/mobile-release.apk
+  native/tv/build/outputs/apk/debug/tv-debug.apk
+  native/tv/build/outputs/apk/release/tv-release.apk
+- No Android device or emulator was connected during this check, so visual
+  caption movement and menu interaction still need a quick on-device check.
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web video player / Vidly stream fallback and correct-language playback
+
+Issue:
+Hanuman Ansh (TMDB 1709391) started in the Gujarati audio version even though
+the first Vidly stream is the Hindi 1080p file. The Hindi MP4 links
+(bcdnt.hakunaymatata.com) return HTTP 429 when a browser sends any Referer
+header, so direct playback of all Vidly MP4 candidates failed. The player then
+walked through every remaining direct candidate before trying the signed
+proxy URLs, eventually landing on Vidly's Edge HLS backup server whose default
+audio track is Gujarati and which has no Hindi track. The player had no Hindi
+track to match there, so it played Gujarati.
+
+What changed:
+- src/Pages/VideoPlayer.jsx: each direct CDN candidate is now followed
+  immediately by its own signed backend proxy URL instead of keeping all
+  signed fallbacks at the very end of the list. If a CDN rejects the direct
+  browser request, playback switches to the same stream through the proxy
+  before trying lower-priority providers or backup servers.
+- This keeps direct-first playback for CDNs that accept it, while fixing the
+  Vidly Hindi MP4 case (the proxy omits Referer for those signed streams and
+  returned HTTP 206 video/mp4).
+
+Files affected:
+src/Pages/VideoPlayer.jsx
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Before the fix, browser test showed all Vidly bcdnt MP4 requests failed with
+  HTTP 429 (blocked text/html), then playback ended on the Edge candidate
+  requesting audio/gu-1 (Gujarati).
+- After the fix, the same page tried the direct Hindi 1080p URL once, then
+  immediately used the signed Hindi 1080p proxy URL (HTTP 206 video/mp4) and
+  played without switching to the Edge Gujarati candidate. The stream's
+  content disposition is "Hanuman Ansh [Hindi]-1080P.mp4" and ffprobe reports
+  its audio language as hin.
+- npm run build succeeded and ESLint on src/Pages/VideoPlayer.jsx passed.
+
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web player / captions staying visible when controls hide
+
+Issue/Feature:
+Web captions could intermittently disappear when the player controls auto-hid,
+especially in fullscreen, and appeared to return when the controls were shown
+again. Chromium reproductions with synthetic tracks, real external SRT tracks,
+HLS.js WebVTT subtitles, touch controls and fullscreen did not find a CSS rule
+that hid the caption overlay. The timing did reveal that real subtitle cues
+often end near the player's 3-second control auto-hide time, and browser/engine
+cue lists can be empty or stale for a poll after seeks or track updates.
+
+What changed and how it works now:
+- Caption polling now checks both activeCues and the track's full cue list
+  against the video clock. It also filters stale active cues, so an empty or
+  outdated activeCues list cannot blank the custom overlay while the current
+  cue is still active.
+- Adjacent subtitle cues with short gaps are bridged for 240ms. Longer gaps
+  still clear captions normally, preserving subtitle timing.
+- If the selected text track is unexpectedly switched back to hidden/disabled,
+  the player restores that track at most once per second instead of leaving the
+  overlay empty until the Subtitles menu is opened.
+- The caption layer now has explicit hidden-UI visibility, z-index and GPU
+  compositing hints. This guards against stale compositor/backdrop layers while
+  controls fade. The required 30px bottom position, 16px gap above visible
+  controls, 320ms movement and Small/Default/Large/Extra-Large sizes are
+  unchanged.
+- Fullscreen handling now distinguishes player-container fullscreen from
+  native video-only fullscreen. If container fullscreen is rejected and the
+  browser falls back to fullscreen on the video element, native captions stay
+  visible because the DOM caption overlay is not part of that native top layer.
+
+Files affected:
+src/Components/Player/WatchPlayer.jsx
+src/Components/Player/player.css
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- ESLint on src/Components/Player/WatchPlayer.jsx passed.
+- npm run build succeeded after the final cue-filter change.
+- Synthetic text-track playback passed through control hide/show and real
+  fullscreen, with the overlay at 30px when hidden and lifted above controls.
+- HLS.js WebVTT playback passed through fullscreen and control hide/show.
+- Touch/mobile emulation passed tap-to-hide, tap-to-show and fullscreen.
+- Temporary deterministic checks passed for empty activeCues manual fallback,
+  stale activeCues after seek, short-gap bridging/clearing, and recovery after
+  the selected track was disabled.
+- Real external SRT playback in Chromium continued to render captions while
+  controls hid and reappeared. All temporary test pages, scripts, HLS fixtures
+  and the generated test video were removed.
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web, Android mobile, Android TV and shared proxy / playback reliability
+
+Issue/Feature:
+Hanuman Ansh and other long progressive-MP4 streams could play normally for
+10-15 minutes and then enter an endless buffering state. Refreshing the page
+immediately resumed from the saved position. The signed links were not expired
+(web proxy links last four hours and the CDN URL still answered range requests
+after more than an hour). The likely cause was a silent stall in the long MP4
+network/proxy/browser-media connection: the player showed buffering but had no
+watchdog to reconnect or walk to another candidate unless the video element
+emitted a fatal error.
+
+What changed and how it works now:
+- Web playback engine now watches media-clock progress once per second. It
+  ignores startup buffering before first progress, pauses, seeks, hidden tabs
+  and existing fatal errors. If a playing stream makes no forward progress for
+  20 seconds, it recovers without a manual refresh:
+  1. HLS first gets a lightweight hls.startLoad() network nudge.
+  2. The current candidate is rebuilt at the captured position. The existing
+     effect cleanup stores currentTime and restores it after reload.
+  3. A third failed recovery uses the normal candidate/server fallback chain.
+  Recovery actions are throttled, seek jumps re-baseline the watchdog, and a
+  healthy minute resets the recovery count. The fast direct-MP4 then signed-
+  proxy order is unchanged; HLS is still only a fallback, not the default.
+- The shared Express playback proxy now streams MP4/media responses through
+  stream.pipeline() instead of a bare response.data.pipe(res). If the CDN
+  stream errors after headers or the browser disconnects, both upstream and
+  client streams are destroyed cleanly and the proxy logs the pipeline error
+  instead of leaving a request pending.
+- Android mobile and TV share the same PlaybackController, so both apps gained
+  position-based stall recovery. ExoPlayer's existing 30-second HTTP timeout
+  and direct-to-proxy error fallback remain. If playback makes no progress for
+  45 seconds without an error, the controller first retries a direct stream
+  through its signed proxy when available, otherwise restarts the current URI
+  at the current position. A second silent stall restarts the current media
+  item again; a third hands a STALL_TIMEOUT failure to the existing ViewModel
+  variant/server fallback flow. Recovery state resets on new stream load,
+  user pause, seek/end/idle states, and after sustained healthy playback.
+- No caption, quality ranking, server order or source-selection behavior was
+  changed by this reliability work.
+
+Files affected:
+server/index.js
+src/Components/Player/usePlaybackEngine.js
+native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- node --check server/index.js passed.
+- ESLint on src/Components/Player/usePlaybackEngine.js passed.
+- npm run build succeeded after the final watchdog baseline fix.
+- A temporary 30-second healthy Hanuman playback check advanced from ~1s to
+  ~31s and produced no false stall-recovery warning. The temporary script was
+  removed.
+- A temporary proxy range check against a separate test server returned
+  HTTP 206 with Content-Range bytes 0-1023/2733193805 and Content-Length 1024.
+  Temporary server logs/process were removed.
+- :core:compileDebugKotlin, :mobile:compileDebugKotlin and
+  :tv:compileDebugKotlin succeeded.
+- Rebuilt all four APKs successfully:
+  native/mobile/build/outputs/apk/debug/mobile-debug.apk
+  native/mobile/build/outputs/apk/release/mobile-release.apk
+  native/tv/build/outputs/apk/debug/tv-debug.apk
+  native/tv/build/outputs/apk/release/tv-release.apk
+- The exact 10-15 minute production stall was not reproducible on demand in a
+  short automated run, so the new watchdog is a defensive recovery path and
+  still benefits from real-device/long-session observation.
+================================================================================
+Date: Thu Dec 31 2026
+Area: Web, Android mobile, Android TV and shared proxy / playback reliability
+
+Issue/Feature:
+Final adjustment to the playback stall watchdog: when all self-healing
+recovery actions failed and the code falls back to the error surface, the
+stalled video element is now paused explicitly. This prevents a late network
+recovery from starting audio behind the error screen.
+
+What was changed and how it works now:
+- The web watchdog pauses the stalled video element right before
+  failPlayback() hands the stream to the existing fallback/error flow.
+- The shared Android PlaybackController pauses the ExoPlayer before it
+  reports the STALL_TIMEOUT failure.
+
+Files affected:
+src/Components/Player/usePlaybackEngine.js
+native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+
+Verified:
+- ESLint on src/Components/Player/usePlaybackEngine.js passed.
+- npm run build succeeded after the change.
+- The core, mobile and TV modules were rebuilt; all four APKs were
+  regenerated successfully.

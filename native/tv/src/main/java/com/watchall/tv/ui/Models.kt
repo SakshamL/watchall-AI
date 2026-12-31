@@ -6,7 +6,7 @@ import com.watchall.core.data.PlayerRequest
 import com.watchall.core.data.SourceList
 
 fun MediaSummary.toPlayerRequest(
-    initialSource: SourceList = SourceList.SERVER_ONE,
+    initialSource: SourceList = SourceList.AUTO,
 ): PlayerRequest = PlayerRequest(
     mediaId = id,
     title = displayTitle,
@@ -21,7 +21,7 @@ fun MediaDetails.toPlayerRequest(
     seasonNumber: Int? = null,
     episodeNumber: Int? = null,
     episodeTitle: String? = null,
-    initialSource: SourceList = SourceList.SERVER_ONE,
+    initialSource: SourceList = SourceList.AUTO,
 ): PlayerRequest = PlayerRequest(
     mediaId = id,
     title = displayTitle,
