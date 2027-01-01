@@ -140,20 +140,38 @@ function pagePathFor({ tmdb, type, season, episode }) {
   return `/movie/${tmdb}`;
 }
 
-async function fetchPageToken(path) {
-  const response = await getText(`${BASE}${path}`, {
-    headers: {
-      "User-Agent": UA,
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    },
-    timeout: TIMEOUT_MS,
-  });
-  if (response.status !== 200) return "";
-  const match = String(response.body || "").match(TOKEN_PATTERN);
-  return match ? match[1] : "";
+async function fetchPageToken(path, diag) {
+  try {
+    const response = await getText(`${BASE}${path}`, {
+      headers: {
+        "User-Agent": UA,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+      timeout: TIMEOUT_MS,
+    });
+    const body = String(response.body || "");
+    const match = body.match(TOKEN_PATTERN);
+    if (diag) {
+      diag.push({
+        step: "page",
+        status: response.status,
+        bytes: body.length,
+        cfCache: response.headers?.["cf-cache-status"] || "",
+        server: response.headers?.server || "",
+        token: !!match,
+      });
+    }
+    if (response.status !== 200) return "";
+    return match ? match[1] : "";
+  } catch (error) {
+    if (diag) {
+      diag.push({ step: "page", error: String(error?.message || error).slice(0, 160) });
+    }
+    throw error;
+  }
 }
 
-async function fetchSources(path, token, query, provider, timeout) {
+async function fetchSources(path, token, query, provider, timeout, diag) {
   const params = new URLSearchParams({
     kind: query.kind,
     provider: provider || "",
@@ -173,17 +191,46 @@ async function fetchSources(path, token, query, provider, timeout) {
     Accept: "application/json, text/plain, */*",
   };
 
-  let response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
-  // The API occasionally answers 503 under load; one quick retry is enough.
-  if (response.status === 503) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
-  }
-  if (response.status !== 200 || !response.body) return null;
   try {
-    return decodeVidlyPayload(response.body);
-  } catch {
-    return null;
+    let response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
+    // The API occasionally answers 503 under load; one quick retry is enough.
+    if (response.status === 503) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
+    }
+    if (diag) {
+      diag.push({
+        step: "sources",
+        provider: provider || "default",
+        status: response.status,
+        bytes: String(response.body || "").length,
+        cfCache: response.headers?.["cf-cache-status"] || "",
+        server: response.headers?.server || "",
+      });
+    }
+    if (response.status !== 200 || !response.body) return null;
+    try {
+      return decodeVidlyPayload(response.body);
+    } catch (error) {
+      if (diag) {
+        diag.push({
+          step: "decode",
+          provider: provider || "default",
+          error: String(error?.message || error).slice(0, 120),
+          sample: String(response.body || "").slice(0, 48),
+        });
+      }
+      return null;
+    }
+  } catch (error) {
+    if (diag) {
+      diag.push({
+        step: "sources",
+        provider: provider || "default",
+        error: String(error?.message || error).slice(0, 160),
+      });
+    }
+    throw error;
   }
 }
 
@@ -505,13 +552,14 @@ async function resolveVidly({
   episode,
   lang = "",
   originalLang = "",
+  diag = null,
 } = {}) {
   if (!/^\d{1,10}$/.test(String(tmdb || ""))) return null;
   const requestedLanguage = normalizeRequestedLanguage(lang || originalLang);
 
   const kind = type === "tv" ? "tv" : "movie";
   const pagePath = pagePathFor({ tmdb, type: kind, season, episode });
-  const token = await fetchPageToken(pagePath).catch(() => "");
+  const token = await fetchPageToken(pagePath, diag).catch(() => "");
 
   const query = {
     kind,
@@ -521,8 +569,17 @@ async function resolveVidly({
   };
 
   const primary = token
-    ? await fetchSources(pagePath, token, query, "", TIMEOUT_MS).catch(() => null)
+    ? await fetchSources(pagePath, token, query, "", TIMEOUT_MS, diag).catch(() => null)
     : null;
+  if (diag) {
+    diag.push({
+      step: "primary",
+      found: !!primary,
+      provider: primary?.provider?.id || "",
+      streams: primary?.streams?.length || 0,
+      servers: primary?.servers?.map((s) => s.id) || [],
+    });
+  }
 
   const groups = [];
   let primaryProbes = Promise.resolve();
@@ -549,7 +606,7 @@ async function resolveVidly({
       if (backups.length) {
         const slots = new Array(backups.length).fill(null);
         const tasks = backups.map((providerId, index) =>
-          fetchSources(pagePath, token, query, providerId, FALLBACK_MS)
+          fetchSources(pagePath, token, query, providerId, FALLBACK_MS, diag)
             .then((data) => {
               if (!data) return;
               const serverLabel =
@@ -595,6 +652,13 @@ async function resolveVidly({
       season: query.season,
       episode: query.episode,
     }).catch(() => null);
+    if (diag) {
+      diag.push({
+        step: "edgeFallback",
+        found: !!edgeGroup,
+        entries: edgeGroup?.entries?.length || 0,
+      });
+    }
     if (edgeGroup) {
       groups.push(edgeGroup);
       await Promise.all(
@@ -603,6 +667,21 @@ async function resolveVidly({
     }
   }
   if (!groups.length) return null;
+  if (diag) {
+    diag.push({
+      step: "groups",
+      requestedLanguage,
+      groups: groups.map((group) => ({
+        label: group.label,
+        entries: group.entries.map((entry) => ({
+          name: entry.name,
+          type: entry.type,
+          quality: entry.quality,
+          languages: [...entry.languages],
+        })),
+      })),
+    });
+  }
 
   // Never silently serve an unrelated language when the requested original
   // audio (and English) is not offered by any candidate we found. This is what

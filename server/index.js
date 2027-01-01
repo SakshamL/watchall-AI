@@ -1048,11 +1048,20 @@ app.get("/api/extract", async (req, res) => {
       console.log(`[vidly] Cache hit: ${cacheKey}`);
       return res.json(cached);
     }
+    const vidlyDiagnostics = req.query.debug === "1" ? [] : null;
     try {
-      const data = await resolveVidly({ tmdb, type, season, episode, lang: originalLang });
+      const data = await resolveVidly({
+        tmdb,
+        type,
+        season,
+        episode,
+        lang: originalLang,
+        diag: vidlyDiagnostics,
+      });
       if (!data) {
         return res.status(404).json({
           error: "Vidly could not find a playable stream. Try another server list.",
+          ...(vidlyDiagnostics ? { diagnostics: vidlyDiagnostics } : {}),
         });
       }
       await applyCorsDecision(data, { label: "vidly" });
@@ -1060,11 +1069,13 @@ app.get("/api/extract", async (req, res) => {
       console.log(
         `[vidly] Result: type=${data.type} candidates=${data.candidates?.length || 0} forceProxy=${data.forceProxy}`
       );
+      if (vidlyDiagnostics) data.diagnostics = vidlyDiagnostics;
       return res.json(data);
     } catch (error) {
       console.error(`[vidly] Error: ${error.message}`);
       return res.status(502).json({
         error: "Vidly could not find a playable stream. Try another server list.",
+        ...(vidlyDiagnostics ? { diagnostics: vidlyDiagnostics } : {}),
       });
     }
   }
