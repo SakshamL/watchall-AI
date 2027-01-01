@@ -802,6 +802,7 @@ app.get("/api/vidly-node-diag", async (req, res) => {
   const out = {};
   const base = "https://vidly.pro";
   const pageUrl = `${base}/movie/27205`;
+  let pageToken = "";
   const browserLike = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -810,6 +811,7 @@ app.get("/api/vidly-node-diag", async (req, res) => {
   try {
     const page = await getSourceText(pageUrl, { headers: browserLike, timeout: 15000 });
     const token = (String(page.body || "").match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
+    pageToken = token;
     out.page = {
       status: page.status,
       len: String(page.body || "").length,
@@ -914,10 +916,25 @@ app.get("/api/vidly-node-diag", async (req, res) => {
         await new Promise((r) => setTimeout(r, 1500));
         mark("after_wait", { url: page.url() });
         const html = await page.content().catch((e) => `ERR:${e.message}`);
-        const token = (String(html).match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
+        const token = pageToken || (String(html).match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
         mark("page_content", { url: page.url(), len: String(html).length, token: !!token });
         if (token) {
           const apiUrl = `${base}/api/sources?kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`;
+          const evalResult = await page.evaluate(async (url) => {
+            try {
+              const r = await fetch(url, { cache: "no-store" });
+              const text = await r.text();
+              return {
+                status: r.status,
+                contentType: r.headers.get("content-type") || "",
+                len: text.length,
+                head: text.slice(0, 120).replace(/\s+/g, " "),
+              };
+            } catch (e) {
+              return { error: String(e && e.message ? e.message : e) };
+            }
+          }, apiUrl).catch((e) => ({ error: `eval:${e.message}` }));
+          mark("api_eval", evalResult);
           const navApi = await page.goto(apiUrl, {
             waitUntil: "domcontentloaded",
             timeout: 45000,
