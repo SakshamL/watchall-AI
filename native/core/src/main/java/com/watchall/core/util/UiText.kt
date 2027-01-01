@@ -46,22 +46,7 @@ object UiText {
 
     fun sourceName(name: String?): String {
         if (name.isNullOrBlank()) return SourceList.AUTO.displayName
-        return when (name.trim().lowercase()) {
-            "auto", "fastest", "0" -> SourceList.AUTO.displayName
-            "viduki", "1", "server1", "server list 1" -> SourceList.SERVER_ONE.displayName
-            "vidnest", "2", "server2", "server list 2" -> SourceList.SERVER_TWO.displayName
-            "netnaija", "server3", "vidsrc", "consumet", "flixhq", "3", "4", "server list 3" ->
-                SourceList.SERVER_THREE.displayName
-            "movy", "9", "server4" -> SourceList.MOVY.displayName
-            "vidrock", "10", "server5" -> SourceList.VIDROCK.displayName
-            "vidly", "11", "server6" -> SourceList.VIDLY.displayName
-            "netmirror", "5", "server7" -> SourceList.NETMIRROR.displayName
-            "khdhub", "4khdhub", "6", "server8" -> SourceList.KHDHUB.displayName
-            "vixsrc", "7", "server9" -> SourceList.VIXSRC.displayName
-            "hdhub4u", "8", "server10" -> SourceList.HDHUB4U.displayName
-            "vaplayer", "server11", "server 11" -> SourceList.VAPLAYER.displayName
-            else -> name
-        }
+        return SourceList.parse(name)?.displayName ?: name
     }
 
     fun sanitize(message: String): String =

@@ -66,30 +66,24 @@ enum class SourceList(
             VIXSRC,
         )
 
-        fun fromApi(value: String?): SourceList =
-            when (value?.trim()?.lowercase()) {
-                AUTO.apiId, "fastest", "0" -> AUTO
-                SERVER_ONE.apiId, "1", SERVER_ONE.alias -> SERVER_ONE
-                SERVER_TWO.apiId, "2", SERVER_TWO.alias -> SERVER_TWO
-                SERVER_THREE.apiId,
-                "server3",
-                "3",
-                "4",
-                "vidsrc",
-                "consumet",
-                "flixhq",
-                SERVER_THREE.alias,
-                -> SERVER_THREE
-                MOVY.apiId, "9", MOVY.alias -> MOVY
-                VIDROCK.apiId, "10", VIDROCK.alias -> VIDROCK
-                VIDLY.apiId, "11", VIDLY.alias -> VIDLY
-                NETMIRROR.apiId, "5", NETMIRROR.alias -> NETMIRROR
-                KHDHUB.apiId, "4khdhub", "6", KHDHUB.alias -> KHDHUB
-                VIXSRC.apiId, "7", VIXSRC.alias -> VIXSRC
-                HDHUB4U.apiId, "8", HDHUB4U.alias -> HDHUB4U
-                VAPLAYER.apiId, VAPLAYER.alias -> VAPLAYER
-                else -> AUTO
-            }
+        private fun normalizeToken(value: String?): String =
+            value
+                ?.trim()
+                ?.lowercase()
+                ?.replace(Regex("[\\s_-]+"), "")
+                .orEmpty()
+
+        /**
+         * Resolves only canonical source ids and the generic server1...server11
+         * aliases. Returns null for unknown or legacy values.
+         */
+        fun parse(value: String?): SourceList? {
+            val token = normalizeToken(value)
+            if (token.isEmpty()) return null
+            return SourceList.entries.firstOrNull { it.apiId == token || it.alias == token }
+        }
+
+        fun fromApi(value: String?): SourceList = parse(value) ?: AUTO
 
         fun available(mediaType: MediaType): List<SourceList> =
             pickerOrder.filter { it.supportsTv || mediaType == MediaType.MOVIE }

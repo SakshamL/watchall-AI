@@ -245,8 +245,8 @@ const VideoPlayer = ({ mediaType = "movie" }) => {
     setSourceId(sourceIdFromValue(urlSourceValue));
   }, [urlSourceValue]);
 
-  // Old links may carry numeric codes or real provider names. Rewrite them to
-  // the generic alias so the address bar never exposes a server name. A resume
+  // Rewrite any valid source value to its generic alias so the address bar
+  // never exposes a server name. Unknown/legacy values resolve to Auto. A resume
   // launch without ?source= is also normalized to its generic alias.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);

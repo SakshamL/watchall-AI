@@ -102,52 +102,17 @@ export const AUTO_SERVER_ORDER = [
   "vixsrc",
 ];
 
-// New generic aliases plus every legacy URL value, numeric code and old display
-// name. This keeps old shared links working while new URLs stay generic.
+// Only canonical server ids, the generic server1...server11 aliases and Auto
+// are valid. Legacy numeric codes and old provider aliases are intentionally
+// not accepted, so a link can never silently open the wrong server.
 const SOURCE_VALUE_LOOKUP = {
   auto: "auto",
-  fastest: "auto",
-  "0": "auto",
-  viduki: "viduki",
-  "1": "viduki",
-  server1: "viduki",
-  serverlist1: "viduki",
-  vidnest: "vidnest",
-  "2": "vidnest",
-  server2: "vidnest",
-  serverlist2: "vidnest",
-  netnaija: "netnaija",
-  vidsrc: "netnaija",
-  consumet: "netnaija",
-  flixhq: "netnaija",
-  "3": "netnaija",
-  "4": "netnaija",
-  server3: "netnaija",
-  serverlist3: "netnaija",
-  movy: "movy",
-  "9": "movy",
-  server4: "movy",
-  vidrock: "vidrock",
-  "10": "vidrock",
-  server5: "vidrock",
-  vidly: "vidly",
-  "11": "vidly",
-  server6: "vidly",
-  netmirror: "netmirror",
-  "5": "netmirror",
-  server7: "netmirror",
-  khdhub: "khdhub",
-  "4khdhub": "khdhub",
-  "6": "khdhub",
-  server8: "khdhub",
-  vixsrc: "vixsrc",
-  "7": "vixsrc",
-  server9: "vixsrc",
-  hdhub4u: "hdhub4u",
-  "8": "hdhub4u",
-  server10: "hdhub4u",
-  vaplayer: "vaplayer",
-  server11: "vaplayer",
+  ...Object.fromEntries(
+    PLAYER_SERVERS.flatMap((server) => [
+      [server.name, server.name],
+      [server.alias, server.name],
+    ])
+  ),
 };
 
 const normalizeSourceValue = (value) =>

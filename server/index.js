@@ -33,6 +33,7 @@ const { resolveMovy } = require("./sources/movy.cjs");
 const { resolveVidRock } = require("./sources/vidrock.cjs");
 const { resolveVidly } = require("./sources/vidly.cjs");
 const { resolveVaPlayer } = require("./sources/vaplayer.cjs");
+const { normalizeSource } = require("./sources/registry.cjs");
 const {
   attachPlayback,
   signedPlaybackPath,
@@ -800,41 +801,13 @@ app.use("/api/extract", (req, res, next) => {
 app.get("/api/extract", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const { tmdb, type = "movie", season, episode } = req.query;
-  const rawSource = String(req.query.source || "").trim().toLowerCase();
   const excludeSources = String(req.query.exclude || "")
     .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  const source =
-    rawSource === "vidnest" || rawSource === "2"
-      ? "vidnest"
-      : rawSource === "netnaija" ||
-          rawSource === "server3" ||
-          rawSource === "consumet" ||
-          rawSource === "flixhq" ||
-          rawSource === "vidsrc" ||
-          rawSource === "3" ||
-          rawSource === "4"
-        ? "netnaija"
-        : rawSource === "netmirror" || rawSource === "5"
-          ? "netmirror"
-          : rawSource === "khdhub" || rawSource === "4khdhub" || rawSource === "6"
-            ? "khdhub"
-            : rawSource === "vixsrc" || rawSource === "7"
-              ? "vixsrc"
-              : rawSource === "hdhub4u" || rawSource === "8"
-                ? "hdhub4u"
-                : rawSource === "movy" || rawSource === "9"
-                  ? "movy"
-                  : rawSource === "vidrock" || rawSource === "10"
-                    ? "vidrock"
-                    : rawSource === "vidly" || rawSource === "11"
-                      ? "vidly"
-                      : rawSource === "vaplayer" || rawSource === "server11"
-                        ? "vaplayer"
-                        : rawSource === "auto" || rawSource === "fastest" || rawSource === "0"
-                          ? "auto"
-                          : "viduki";
+    .map((value) => normalizeSource(value))
+    .filter((value) => value && value !== "auto");
+  // Unknown or legacy source values consistently fall back to Auto, matching
+  // the web and native clients instead of silently trying Server 1.
+  const source = normalizeSource(req.query.source) || "auto";
   const forcedSrv =
     typeof req.query.srv === "string" ? req.query.srv.trim().replace(/[^A-Za-z]/g, "") : "";
   // TMDB original_language of the title (e.g. "hi"). Hindi titles get Viduki's
