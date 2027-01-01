@@ -867,12 +867,42 @@ app.get("/api/vidly-node-diag", async (req, res) => {
       len: nativeBody.length,
       body: nativeBody.slice(0, 160),
     };
+    out.variants = {};
+    const qs = `kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`;
+    for (const [name, path] of Object.entries({
+      trailing: `/api/sources/?${qs}`,
+      doubleSlash: `/api//sources?${qs}`,
+      encodedS: `/api/%73ources?${qs}`,
+      encodedLast: `/api/source%73?${qs}`,
+      dotApi: `/./api/sources?${qs}`,
+      dotInside: `/api/./sources?${qs}`,
+      dotDot: `/movie/27205/%2e%2e/%2e%2e/api/sources?${qs}`,
+    })) {
+      try {
+        const r = await getSourceText(`${base}${path}`, {
+          headers: headerSets.browser,
+          timeout: 15000,
+        });
+        out.variants[name] = {
+          status: r.status,
+          contentType: r.headers["content-type"] || "",
+          len: String(r.body || "").length,
+          head: String(r.body || "").slice(0, 60).replace(/\s+/g, " "),
+        };
+      } catch (error) {
+        out.variants[name] = { error: error.message };
+      }
+    }
   } catch (error) {
     out.error = error.message;
   }
   if (req.query.browser === "1") {
+    const outBrowser = { steps: [] };
+    const mark = (step, extra) => outBrowser.steps.push({ step, ...extra });
+    let browser;
     try {
-      const browser = await getBrowser();
+      browser = await getBrowser();
+      mark("connected");
       const page = await browser.newPage();
       try {
         await page.setUserAgent(browserLike["User-Agent"]);
@@ -880,35 +910,38 @@ app.get("/api/vidly-node-diag", async (req, res) => {
           waitUntil: "domcontentloaded",
           timeout: 45000,
         });
-        const html = await page.content();
-        const token = (html.match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
-        const result = await page.evaluate(async (url) => {
-          try {
-            const r = await fetch(url, { cache: "no-store" });
-            const text = await r.text();
-            return {
-              status: r.status,
-              contentType: r.headers.get("content-type") || "",
-              len: text.length,
-              body: text.slice(0, 160),
-            };
-          } catch (e) {
-            return { error: String(e && e.message ? e.message : e) };
-          }
-        }, `${base}/api/sources?kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`);
-        out.browser = {
-          navStatus: nav ? nav.status() : 0,
-          title: await page.title().catch(() => ""),
-          token: !!token,
-          api: result,
-        };
+        mark("page_nav", { status: nav ? nav.status() : 0, url: page.url() });
+        await new Promise((r) => setTimeout(r, 1500));
+        mark("after_wait", { url: page.url() });
+        const html = await page.content().catch((e) => `ERR:${e.message}`);
+        const token = (String(html).match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
+        mark("page_content", { url: page.url(), len: String(html).length, token: !!token });
+        if (token) {
+          const apiUrl = `${base}/api/sources?kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`;
+          const navApi = await page.goto(apiUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: 45000,
+          });
+          const apiText = await page.content().catch(() => "");
+          const bodyText = await page.evaluate(() => document.body ? document.body.innerText : "").catch(() => "");
+          mark("api_nav", {
+            status: navApi ? navApi.status() : 0,
+            url: page.url(),
+            contentType: navApi ? navApi.headers()["content-type"] || "" : "",
+            htmlLen: String(apiText).length,
+            textLen: String(bodyText).length,
+            head: String(bodyText || apiText).slice(0, 120).replace(/\s+/g, " "),
+          });
+        }
       } finally {
         await page.close().catch(() => {});
-        await browser.close().catch(() => {});
       }
     } catch (error) {
-      out.browserError = error.message;
+      mark("error", { message: error.message });
+    } finally {
+      if (browser) await browser.close().catch(() => {});
     }
+    out.browser = outBrowser;
   }
   res.json(out);
 });
