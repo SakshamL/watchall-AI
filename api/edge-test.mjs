@@ -5,10 +5,9 @@ const UA =
 const TOKEN_PATTERN = /\\"token\\":\\"([^\\"]+)\\"/;
 
 export default async function handler(request) {
-  const out = { runtime: "edge", colo: request.headers.get("x-vercel-id") || "" };
+  const out = { runtime: "edge", colo: request.headers.get("x-vercel-id") || "", tests: [] };
   try {
-    const path = new URL(request.url).searchParams.get("path") || "/movie/1709391";
-    const page = await fetch(`https://vidly.pro${path}`, {
+    const page = await fetch("https://vidly.pro/movie/1709391", {
       headers: {
         "User-Agent": UA,
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -16,36 +15,49 @@ export default async function handler(request) {
     });
     const html = await page.text();
     const match = html.match(TOKEN_PATTERN);
-    out.page = {
-      status: page.status,
-      bytes: html.length,
-      cfCache: page.headers.get("cf-cache-status") || "",
-      token: !!match,
-    };
+    out.page = { status: page.status, bytes: html.length, token: !!match };
     if (match) {
-      const params = new URLSearchParams({
+      const qs = new URLSearchParams({
         kind: "movie",
         provider: "",
         t: match[1],
         tmdb: "1709391",
-      });
-      const api = await fetch(`https://vidly.pro/api/sources?${params}`, {
-        headers: {
-          "User-Agent": UA,
-          Referer: "https://vidly.pro/movie/1709391",
-          Origin: "https://vidly.pro",
-          Accept: "application/json, text/plain, */*",
-        },
-      });
-      const text = await api.text();
-      out.sources = {
-        status: api.status,
-        bytes: text.length,
-        cfCache: api.headers.get("cf-cache-status") || "",
-        cfMitigated: api.headers.get("cf-mitigated") || "",
-        v1: text.startsWith("v1."),
-        snippet: text.replace(/\s+/g, " ").slice(0, 220),
-      };
+      }).toString();
+      const cases = [
+        ["noParams", "https://vidly.pro/api/sources"],
+        ["normal", `https://vidly.pro/api/sources?${qs}`],
+        ["trailing", `https://vidly.pro/api/sources/?${qs}`],
+        ["doubleSlash", `https://vidly.pro/api//sources?${qs}`],
+        ["dot", `https://vidly.pro/api/./sources?${qs}`],
+        ["encodedApi", `https://vidly.pro/%61pi/sources?${qs}`],
+        ["encodedSources", `https://vidly.pro/api/%73ources?${qs}`],
+        ["encodedSlash", `https://vidly.pro/api%2Fsources?${qs}`],
+        ["randomPage", "https://vidly.pro/movie/99999991"],
+      ];
+      for (const [name, url] of cases) {
+        try {
+          const started = Date.now();
+          const res = await fetch(url, {
+            headers: {
+              "User-Agent": UA,
+              Accept: "application/json, text/plain, */*",
+              Referer: "https://vidly.pro/movie/1709391",
+              Origin: "https://vidly.pro",
+            },
+          });
+          const text = await res.text();
+          out.tests.push({
+            name,
+            status: res.status,
+            ms: Date.now() - started,
+            bytes: text.length,
+            v1: text.startsWith("v1."),
+            snippet: text.startsWith("v1.") ? "" : text.replace(/\s+/g, " ").slice(0, 100),
+          });
+        } catch (error) {
+          out.tests.push({ name, error: String(error?.message || error).slice(0, 100) });
+        }
+      }
     }
   } catch (error) {
     out.error = String(error?.message || error).slice(0, 200);
