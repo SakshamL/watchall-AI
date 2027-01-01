@@ -30,6 +30,7 @@ private data class ExtractResponseDto(
     val referer: String? = null,
     val source: String? = null,
     @SerializedName("forceProxy") val forceProxy: Boolean = false,
+    @SerializedName("proxyOnly") val proxyOnly: Boolean = false,
     @SerializedName("primaryNoReferer") val primaryNoReferer: Boolean = false,
     @SerializedName("noReferer") val noReferer: Boolean = false,
     @SerializedName("manifestUrl") val manifestUrl: String? = null,
@@ -177,7 +178,9 @@ class WatchAllApi(
         signed: String,
         referer: String,
         forceProxy: Boolean,
+        proxyOnly: Boolean = false,
     ): String = when {
+        proxyOnly && signed.isNotBlank() -> signed
         resolved.isNotBlank() -> resolved
         forceProxy && signed.isNotBlank() -> signed
         forceProxy -> proxyUrl(resolved, type, referer)
@@ -283,7 +286,7 @@ class WatchAllApi(
             playbackUrl = if (isEmbed) {
                 originalUrl
             } else {
-                playbackUrlFor(originalUrl, type, signedManifest, referer, dto.forceProxy)
+                playbackUrlFor(originalUrl, type, signedManifest, referer, dto.forceProxy, dto.proxyOnly)
             },
             originalUrl = originalUrl,
             type = if (isEmbed) "embed" else type,
@@ -323,7 +326,7 @@ class WatchAllApi(
             if (type.isBlank()) type = "mp4"
             val signed = signedFor(signedRaw)
             val candidate = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy),
+                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
                 originalUrl = resolved,
                 type = type,
                 quality = 0,
@@ -347,7 +350,7 @@ class WatchAllApi(
             if (type.isBlank()) type = "mp4"
             val signed = signedFor(candidate.manifestUrl)
             val variant = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy),
+                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
                 originalUrl = resolved,
                 type = type,
                 quality = candidate.quality ?: candidate.height ?: qualityFromUrl(resolved),
@@ -368,7 +371,7 @@ class WatchAllApi(
             val type = normalizeType(stream.type?.trim().orEmpty()).ifBlank { inferType(resolved).ifBlank { "mp4" } }
             val signed = signedFor(stream.manifestUrl)
             val variant = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy),
+                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
                 originalUrl = resolved,
                 type = type,
                 quality = stream.quality ?: stream.height ?: qualityFromUrl(resolved),

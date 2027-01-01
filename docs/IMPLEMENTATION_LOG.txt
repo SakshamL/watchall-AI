@@ -3406,3 +3406,135 @@ Verified:
 - npm run build succeeded after the change.
 - The core, mobile and TV modules were rebuilt; all four APKs were
   regenerated successfully.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Web, Android mobile, Android TV and stream extraction / proxy
+
+Issue/Feature:
+Added a new movie and TV source under the generic public name "Server 11"
+(internal id "vaplayer", alias "server11") and wired it through the server,
+the web player and both native Android apps. The source is integrated into
+the automatic server chain at the end of the existing order.
+
+What was changed and how it works now:
+- Added a new server-side adapter that resolves a TMDB movie or TV episode
+  through the provider embed page, reads its player configuration, requests
+  the stream metadata with the single-use page token, decrypts the encoded
+  stream list with the site's WASM decoder, exchanges the generation token
+  for a host playback token, and returns the token-stamped HLS URLs.
+- Every child playlist needs the host token, and video segments are actually
+  JPEG images with an MPEG-TS payload appended. The proxy now passes the
+  token down to same-origin child playlists and segments, downloads photo
+  segments in full, cuts off the image prefix, and serves clean MPEG-TS with
+  range support and caching. Because of this the source is marked proxy-only
+  so all clients always play through the WatchAll proxy.
+- Registered "vaplayer" / "server11" in the server source parsing, added the
+  /api/extract route with caching, and appended the source to the Auto chain.
+- Web: added Server 11 to the server list, source selector, Auto order,
+  aliases, name sanitization and extraction timeout.
+- Native core: added the VAPLAYER source entry with picker and Auto order,
+  updated source/name mappings and sanitization, and added proxy-only support
+  to the stream response handling so the signed WatchAll playback URL is used
+  instead of the raw stream URL.
+- Provider branding stays server-side; the UI only shows "Server 11".
+
+Files affected:
+server/sources/vaplayer.cjs (new)
+server/index.js
+server/sources/chain.cjs
+src/Components/Player/playerUtils.js
+src/Components/SourceSelectModal.jsx
+src/Pages/VideoPlayer.jsx
+native/core/src/main/java/com/watchall/core/data/Models.kt
+native/core/src/main/java/com/watchall/core/util/UiText.kt
+native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- node --check passed for server/index.js, server/sources/vaplayer.cjs and
+  server/sources/chain.cjs.
+- Direct adapter test extracted a movie in about 3.5 seconds and a TV episode
+  in about 2.8 seconds, each with HLS candidates.
+- End-to-end test against the local server on a test port confirmed movie,
+  TV and the "server11" alias extraction, rewritten master/variant playlists,
+  full segments served as video/mp2t starting with MPEG-TS sync bytes, and
+  range requests returning HTTP 206 with the correct Content-Range.
+- Auto chain test with all other sources excluded resolved to vaplayer.
+- ESLint passed on the changed web files and npm run build succeeded.
+- Gradle compilation of :core, :mobile and :tv succeeded.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Player quality labels (web, Android mobile, Android TV)
+
+Issue/Feature:
+Widescreen streams were shown with raw vertical pixel counts such as 804p,
+536p and 268p instead of the standard 1080p, 720p and 360p tiers used by the
+provider's own player. Those streams already were the 1080p/720p/360p
+renditions; only the label was wrong because a 1080p widescreen encode is
+1920x804 and a 720p encode is 1280x536.
+
+What was changed and how it works now:
+- Web: the quality label helper now maps the rendered video width to the
+  nearest standard width tier (3840 = 4K, 2560 = 1440p, 1920 = 1080p,
+  1280 = 720p, 854 = 480p, 640 = 360p, 426 = 240p) and falls back to the
+  nearest standard height when width is missing. The active Auto quality
+  label now uses the matched quality option so it also shows the standard
+  tier instead of the raw height.
+- Native core: added the same standard-tier helper to UiText and used the
+  track format width/height when building video quality options in the
+  playback controller. The active quality label is now exposed in the
+  playback snapshot.
+- Mobile and TV: the quality sheet, current quality row and Auto subtitle
+  show standard quality labels. Quality selection still works by the same
+  underlying height values, and no stream extraction or proxy behavior
+  changed.
+
+Files affected:
+src/Components/Player/playerUtils.js
+src/Components/Player/PlayerSettings.jsx
+native/core/src/main/java/com/watchall/core/util/UiText.kt
+native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Quality label checks returned 1080p for 1920x804, 720p for 1280x536,
+  360p for 640x268, 720p for 1204x720, 360p for 602x360, and 4K for
+  3840x1600.
+- ESLint passed on the changed web files and npm run build succeeded.
+- Gradle compilation of :core, :mobile and :tv succeeded.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Auto mode server order (server, web, Android mobile, Android TV)
+
+Issue/Feature:
+Moved Server 11 (vaplayer) to the second position in the automatic server
+traversal order so it is attempted right after the first source instead of
+being the last fallback.
+
+What was changed and how it works now:
+- Web: Server 11 is now second in AUTO_SERVER_ORDER. Auto mode tries the
+  first source, then Server 11, then the previous remaining order.
+- Native core: moved VAPLAYER to second in SourceList.autoOrder. Both the
+  Android mobile app and the Android TV app consume this shared order for
+  auto extraction, fallback rotation and loading progress, so they now try
+  Server 11 second as well. The manual Server 1..11 picker order is unchanged.
+- Server: moved the vaplayer block in the backend auto chain to run directly
+  after the first source (VidRock), before Movy and the rest. Every other
+  source keeps its previous relative order.
+
+Files affected:
+src/Components/Player/playerUtils.js
+native/core/src/main/java/com/watchall/core/data/Models.kt
+server/sources/chain.cjs
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Web AUTO_SERVER_ORDER now lists vidly -> vaplayer -> vidrock -> ...
+- Server chain dispatch test showed diagnostics order vidrock -> vaplayer
+  when the first resolver returned null.
+- Real server auto extraction with the first source excluded returned
+  source=vaplayer (Server 11) with a signed manifest URL.
+- ESLint passed on the changed web file and npm run build succeeded.
+- Forced Gradle recompilation of :core, :mobile and :tv succeeded.

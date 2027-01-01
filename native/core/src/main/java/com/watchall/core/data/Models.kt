@@ -31,10 +31,11 @@ enum class SourceList(
     NETMIRROR("netmirror", "Server 7", "Fast direct stream", true, "server7", 7),
     KHDHUB("khdhub", "Server 8", "High quality", true, "server8", 8),
     VIXSRC("vixsrc", "Server 9", "Adaptive stream", true, "server9", 9),
-    HDHUB4U("hdhub4u", "Server 10", "Large catalogue", true, "server10", 10);
+    HDHUB4U("hdhub4u", "Server 10", "Large catalogue", true, "server10", 10),
+    VAPLAYER("vaplayer", "Server 11", "Movies and TV", true, "server11", 11);
 
     companion object {
-        /** Generic player-menu order, matching the web player's Server 1..10. */
+        /** Generic player-menu order, matching the web player's Server 1..11. */
         val pickerOrder: List<SourceList> = listOf(
             AUTO,
             SERVER_ONE,
@@ -47,11 +48,13 @@ enum class SourceList(
             KHDHUB,
             VIXSRC,
             HDHUB4U,
+            VAPLAYER,
         )
 
         /** Canonical Auto/fallback order, matching the web player. */
         val autoOrder: List<SourceList> = listOf(
             VIDLY,
+            VAPLAYER,
             VIDROCK,
             SERVER_ONE,
             SERVER_TWO,
@@ -84,6 +87,7 @@ enum class SourceList(
                 KHDHUB.apiId, "4khdhub", "6", KHDHUB.alias -> KHDHUB
                 VIXSRC.apiId, "7", VIXSRC.alias -> VIXSRC
                 HDHUB4U.apiId, "8", HDHUB4U.alias -> HDHUB4U
+                VAPLAYER.apiId, VAPLAYER.alias -> VAPLAYER
                 else -> AUTO
             }
 

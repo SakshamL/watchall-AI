@@ -14,6 +14,7 @@ const SOURCES = [
   { id: "khdhub", title: "Server 8", hint: "High quality" },
   { id: "vixsrc", title: "Server 9", hint: "Adaptive stream" },
   { id: "hdhub4u", title: "Server 10", hint: "Large catalogue" },
+  { id: "vaplayer", title: "Server 11", hint: "Movies and TV" },
 ];
 
 export default function SourceSelectModal({ open, onClose, onSelect }) {

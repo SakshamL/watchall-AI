@@ -39,14 +39,19 @@ export default function PlayerSettings({
       (b.height || b.bitrate || 0) - (a.height || a.bitrate || 0)
   );
   const currentQuality = qualities.find((item) => item.id === snapshot.quality);
+  const activeQuality = qualities.find(
+    (item) => item.height === snapshot.activeQualityHeight
+  );
   const playingQualityLabel =
     currentQuality
       ? qualityLabel(currentQuality)
-      : snapshot.activeQualityHeight
-        ? `${snapshot.activeQualityHeight}p`
-        : qualities[0]
-          ? qualityLabel(qualities[0])
-          : "";
+      : activeQuality
+        ? qualityLabel(activeQuality)
+        : snapshot.activeQualityHeight
+          ? `${snapshot.activeQualityHeight}p`
+          : qualities[0]
+            ? qualityLabel(qualities[0])
+            : "";
   const currentAudio =
     snapshot.audioTracks?.[snapshot.audioTrack] || null;
   const currentSubtitle =

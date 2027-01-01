@@ -79,16 +79,18 @@ export const PLAYER_SERVERS = [
   { name: "khdhub", alias: "server8", label: "Server 8", mp4: false },
   { name: "vixsrc", alias: "server9", label: "Server 9", mp4: false },
   { name: "hdhub4u", alias: "server10", label: "Server 10", mp4: false },
+  { name: "vaplayer", alias: "server11", label: "Server 11", mp4: false },
 ];
 
 const SERVER_BY_ID = new Map(
   PLAYER_SERVERS.map((server) => [server.name, server])
 );
 
-// Canonical Auto fallback order. Vidly and VidRock are preferred first; the
-// Viduki/Vidnest parent lists come next, followed by the remaining providers.
+// Canonical Auto fallback order. Vidly is preferred first, then Server 11,
+// followed by VidRock, the Viduki/Vidnest parent lists and the rest.
 export const AUTO_SERVER_ORDER = [
   "vidly",
+  "vaplayer",
   "vidrock",
   "viduki",
   "vidnest",
@@ -144,6 +146,8 @@ const SOURCE_VALUE_LOOKUP = {
   hdhub4u: "hdhub4u",
   "8": "hdhub4u",
   server10: "hdhub4u",
+  vaplayer: "vaplayer",
+  server11: "vaplayer",
 };
 
 const normalizeSourceValue = (value) =>
@@ -193,6 +197,7 @@ const SERVER_TEXT_REPLACEMENTS = [
   [/\b(?:4K)?HDHub\b|\bKHDHub\b/gi, "Server 8"],
   [/\bVixSrc\b/gi, "Server 9"],
   [/\bHDHub4u\b/gi, "Server 10"],
+  [/\b(?:VaPlayer|VidAPI)\b/gi, "Server 11"],
   [/\bViduki\b/gi, "Server 1"],
 ];
 
@@ -401,11 +406,49 @@ export async function sniffSourceType(url) {
   }
 }
 
+// Widescreen encodes often have a shorter vertical height than the quality
+// tier they belong to (for example a 1080p source at 1920x804). Match the
+// provider player's standard labels by mapping the rendered width first and
+// falling back to the height when the width is missing.
+const QUALITY_WIDTH_TIERS = [
+  { pixels: 3840, label: "4K" },
+  { pixels: 2560, label: "1440p" },
+  { pixels: 1920, label: "1080p" },
+  { pixels: 1280, label: "720p" },
+  { pixels: 854, label: "480p" },
+  { pixels: 640, label: "360p" },
+  { pixels: 426, label: "240p" },
+];
+
+const QUALITY_HEIGHT_TIERS = [
+  { pixels: 2160, label: "4K" },
+  { pixels: 1440, label: "1440p" },
+  { pixels: 1080, label: "1080p" },
+  { pixels: 720, label: "720p" },
+  { pixels: 480, label: "480p" },
+  { pixels: 360, label: "360p" },
+  { pixels: 240, label: "240p" },
+];
+
+function nearestQualityLabel(value, tiers) {
+  let closest = tiers[tiers.length - 1];
+  let minDiff = Math.abs(value - closest.pixels);
+  for (const tier of tiers) {
+    const diff = Math.abs(value - tier.pixels);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closest = tier;
+    }
+  }
+  return closest.label;
+}
+
 export function qualityLabel(track) {
   if (!track) return "Auto";
-  if (track.height >= 2160) return "4K";
-  if (track.height >= 1080) return `${track.height}p`;
-  if (track.height) return `${track.height}p`;
+  const width = Number(track.width) || 0;
+  const height = Number(track.height) || 0;
+  if (width > 0) return nearestQualityLabel(width, QUALITY_WIDTH_TIERS);
+  if (height > 0) return nearestQualityLabel(height, QUALITY_HEIGHT_TIERS);
   if (track.bitrate) return `${Math.round(track.bitrate / 1000)} kbps`;
   return `Level ${Number(track.id) + 1}`;
 }

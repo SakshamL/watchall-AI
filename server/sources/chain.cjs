@@ -87,19 +87,38 @@ function withTimeout(promise, ms) {
 
 async function resolveChain(
   params,
-  { resolveNetnaija, resolveHdhub4uFn, resolveMovyFn, resolveVidRockFn, resolveVidlyFn } = {}
+  {
+    resolveNetnaija,
+    resolveHdhub4uFn,
+    resolveMovyFn,
+    resolveVidRockFn,
+    resolveVidlyFn,
+    resolveVaPlayerFn,
+  } = {}
 ) {
   const diagnostics = [];
   const started = Date.now();
   const excluded = new Set(params.exclude || []);
 
-  // VidRock is tried FIRST in auto mode, then Movy, then Vidly, then the
-  // hedged fast tier.
+  // VidRock is tried FIRST in auto mode, then VaPlayer (Server 11), then
+  // Movy, then Vidly, then the hedged fast tier.
   let result = null;
   if (resolveVidRockFn && !excluded.has("vidrock")) {
     result = await timed(
       "vidrock",
       () => withTimeout(resolveVidRockFn(params), Number(process.env.CHAIN_VIDROCK_MS) || 9000),
+      diagnostics
+    );
+  }
+
+  if (!result && resolveVaPlayerFn && !excluded.has("vaplayer")) {
+    result = await timed(
+      "vaplayer",
+      () =>
+        withTimeout(
+          resolveVaPlayerFn(params),
+          Number(process.env.CHAIN_VAPLAYER_MS) || 20000
+        ),
       diagnostics
     );
   }

@@ -32,6 +32,7 @@ const { resolveHdhub4u } = require("./sources/hdhub4u.cjs");
 const { resolveMovy } = require("./sources/movy.cjs");
 const { resolveVidRock } = require("./sources/vidrock.cjs");
 const { resolveVidly } = require("./sources/vidly.cjs");
+const { resolveVaPlayer } = require("./sources/vaplayer.cjs");
 const {
   attachPlayback,
   signedPlaybackPath,
@@ -425,6 +426,37 @@ function classifyTarget(url, hint) {
   return "";
 }
 
+// VaPlayer /plp/ segments are a JPEG (or photo) prefix followed by MPEG-TS.
+// The URL itself carries the prefix length: parseInt(hex, 16) - first 7 hex
+// chars of the 32-char path key, exactly like the site's player loader.
+const VA_PHOTO_SEGMENT_RE =
+  /\/staticp\/([0-9a-f]{32})\/[0-9a-f]{32}\/[A-Za-z0-9_-]{22}-([0-9a-f]{1,10})\.jpg(?:$|[?#])/i;
+
+function vaPhotoPrefixBytes(url) {
+  const match = VA_PHOTO_SEGMENT_RE.exec(String(url || ""));
+  if (!match) return 0;
+  const bytes = parseInt(match[2], 16) - parseInt(match[1].slice(0, 7), 16);
+  return bytes > 0 && bytes < 50_000_000 ? bytes : 0;
+}
+
+// VaPlayer /plp/ playlists require the host token on every request. Child
+// URLs are relative paths without a query, so carry the parent's token onto
+// same-origin /plp/ and /staticp/ children while rewriting.
+function withInheritedStreamToken(absolute, baseUrl) {
+  try {
+    const parent = new URL(baseUrl);
+    const token = parent.searchParams.get("token");
+    if (!token) return absolute;
+    const child = new URL(absolute);
+    if (child.origin !== parent.origin) return absolute;
+    if (!/^\/(?:plp|staticp)\//.test(child.pathname)) return absolute;
+    if (!child.searchParams.get("token")) child.searchParams.set("token", token);
+    return child.toString();
+  } catch {
+    return absolute;
+  }
+}
+
 // Best-effort labels for progressive MP4 candidates. CDNs frequently encode the
 // resolution and codec in the filename or query string, which is enough for the
 // player to offer a useful "720p / 1080p" picker even when the server does not
@@ -794,9 +826,11 @@ app.get("/api/extract", async (req, res) => {
                     ? "vidrock"
                     : rawSource === "vidly" || rawSource === "11"
                       ? "vidly"
-                      : rawSource === "auto" || rawSource === "fastest" || rawSource === "0"
-                        ? "auto"
-                        : "viduki";
+                      : rawSource === "vaplayer" || rawSource === "server11"
+                        ? "vaplayer"
+                        : rawSource === "auto" || rawSource === "fastest" || rawSource === "0"
+                          ? "auto"
+                          : "viduki";
   const forcedSrv =
     typeof req.query.srv === "string" ? req.query.srv.trim().replace(/[^A-Za-z]/g, "") : "";
   // TMDB original_language of the title (e.g. "hi"). Hindi titles get Viduki's
@@ -1092,6 +1126,34 @@ app.get("/api/extract", async (req, res) => {
     }
   }
 
+  if (source === "vaplayer") {
+    const cacheKey = `vaplayer:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cached = getCachedExtract(cacheKey);
+    if (cached) {
+      console.log(`[vaplayer] Cache hit: ${cacheKey}`);
+      return res.json(cached);
+    }
+    try {
+      const data = await resolveVaPlayer({ tmdb, type, season, episode });
+      if (!data) {
+        return res.status(404).json({
+          error: "Server 11 could not find a playable stream. Try another server list.",
+        });
+      }
+      await applyCorsDecision(data, { label: "vaplayer" });
+      setCachedExtract(cacheKey, data);
+      console.log(
+        `[vaplayer] Result: type=${data.type} candidates=${data.candidates?.length || 0} forceProxy=${data.forceProxy}`
+      );
+      return res.json(data);
+    } catch (error) {
+      console.error(`[vaplayer] Error: ${error.message}`);
+      return res.status(502).json({
+        error: "Server 11 could not find a playable stream. Try another server list.",
+      });
+    }
+  }
+
   if (source === "auto") {
     const cacheKey = `auto:${type}:${tmdb}:${season || ""}:${episode || ""}:${excludeSources.slice().sort().join(",")}`;
     const cached = getCachedExtract(cacheKey);
@@ -1110,6 +1172,7 @@ app.get("/api/extract", async (req, res) => {
           resolveMovyFn: resolveMovy,
           resolveVidRockFn: resolveVidRock,
           resolveVidlyFn: resolveVidly,
+          resolveVaPlayerFn: resolveVaPlayer,
         }
       );
       if (!result) {
@@ -1933,6 +1996,45 @@ async function handleProxy(req, res) {
     upstreamHeaders["If-Range"] = req.headers["if-range"];
   }
 
+  // VaPlayer photo-prepend HLS segments arrive as image/jpeg with a variable
+  // prefix before the MPEG-TS payload. Fetch the whole segment, cut the prefix
+  // and serve the remaining bytes as MPEG-TS so hls.js / ExoPlayer can play it.
+  const photoPrefix = vaPhotoPrefixBytes(targetUrl);
+  if (photoPrefix > 0) {
+    const photoHeaders = { ...upstreamHeaders };
+    delete photoHeaders.Range;
+    delete photoHeaders["If-Range"];
+    const response = await axios({
+      method: "GET",
+      url: targetUrl,
+      responseType: "arraybuffer",
+      timeout: 35000,
+      headers: photoHeaders,
+      httpAgent,
+      httpsAgent,
+      validateStatus: () => true,
+      maxRedirects: 5,
+      maxContentLength: 64 * 1024 * 1024,
+      decompress: false,
+    });
+    if (response.status >= 400) {
+      res.status(response.status);
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      return res.end(`Upstream media request failed (${response.status})`);
+    }
+    const raw = Buffer.from(response.data || []);
+    const media = raw.length > photoPrefix ? raw.subarray(photoPrefix) : raw;
+    const contentType = "video/mp2t";
+    if (!req.headers.range) cacheSet(cacheKey, media, contentType);
+    return sendMedia(
+      req,
+      res,
+      media,
+      contentType,
+      mediaCache ? { "Cache-Control": mediaCache } : {}
+    );
+  }
+
   const isProgressive = /\.(mp4|m4v|webm)([?#]|$)/i.test(targetUrl);
   // HLS segments are also streamed straight through now. Buffering a full
   // segment in memory before forwarding added one complete segment download
@@ -2107,8 +2209,9 @@ function rewritePlaylist(text, baseUrl, referer, buildUrl) {
     typeof buildUrl === "function" ? buildUrl : (uri) => proxyQueryUrl(uri, referer);
 
   const rewriteUri = (uri) => {
-    const absolute = resolveMediaUrl(uri, baseUrl);
-    if (!isHttpUrl(absolute)) return uri;
+    const resolved = resolveMediaUrl(uri, baseUrl);
+    if (!isHttpUrl(resolved)) return uri;
+    const absolute = withInheritedStreamToken(resolved, baseUrl);
     if (!absolute.includes(".m3u8")) segmentUrls.push(absolute);
     return toProxy(absolute);
   };

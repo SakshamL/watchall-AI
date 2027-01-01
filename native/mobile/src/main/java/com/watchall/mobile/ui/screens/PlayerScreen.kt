@@ -1119,10 +1119,12 @@ private fun PlayerSheetContent(
             }
 
             PlayerSheet.QUALITY -> {
+                val activeQualityLabel = snapshot.activeVideoLabel?.takeIf { it.isNotBlank() }
+                    ?: snapshot.activeVideoHeight?.takeIf { it > 0 }?.let { "${it}p" }
                 OptionRow(
                     title = "Auto",
-                    subtitle = if (selectedQuality == null && (snapshot.activeVideoHeight ?: 0) > 0) {
-                        "Playing ${snapshot.activeVideoHeight}p"
+                    subtitle = if (selectedQuality == null && activeQualityLabel != null) {
+                        "Playing $activeQualityLabel"
                     } else {
                         "Let WatchAll choose the best quality"
                     },
@@ -1241,8 +1243,10 @@ private fun PlayerMainMenu(
     onOpen: (PlayerSheet) -> Unit,
 ) {
     val activeHeight = snapshot.activeVideoHeight
+    val selectedOption = snapshot.videoOptions.firstOrNull { it.height == selectedQuality }
     val qualityValue = when {
-        selectedQuality != null -> "${selectedQuality}p"
+        selectedQuality != null -> selectedOption?.label ?: "${selectedQuality}p"
+        !snapshot.activeVideoLabel.isNullOrBlank() -> "Auto · ${snapshot.activeVideoLabel}"
         activeHeight != null && activeHeight > 0 -> "Auto · ${activeHeight}p"
         else -> "Auto"
     }

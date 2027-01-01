@@ -24,6 +24,7 @@ import com.watchall.core.net.WatchAllApi
 import com.watchall.core.prefs.PreferencesStore
 import com.watchall.core.util.DeviceProfile
 import com.watchall.core.util.DeviceTier
+import com.watchall.core.util.UiText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,7 @@ data class PlaybackSnapshot(
     val audioOptions: List<TrackChoice> = emptyList(),
     val textOptions: List<TrackChoice> = emptyList(),
     val activeVideoHeight: Int? = null,
+    val activeVideoLabel: String? = null,
     val activeAudioId: String? = null,
     val activeTextId: String? = null,
     val videoWidth: Int = 0,
@@ -621,6 +623,10 @@ class PlaybackController(context: Context) {
         val duration = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
         val position = exoPlayer.currentPosition.coerceAtLeast(0L)
         val buffered = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+        val videoFormat = exoPlayer.videoFormat
+        val activeVideoLabel = videoFormat
+            ?.takeIf { it.width > 0 || it.height > 0 }
+            ?.let { UiText.qualityLabel(it.width, it.height) }
         _snapshot.update {
             it.copy(
                 positionMs = position,
@@ -630,7 +636,8 @@ class PlaybackController(context: Context) {
                 isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
                 isEnded = exoPlayer.playbackState == Player.STATE_ENDED,
                 speed = exoPlayer.playbackParameters.speed,
-                activeVideoHeight = exoPlayer.videoFormat?.height,
+                activeVideoHeight = videoFormat?.height,
+                activeVideoLabel = activeVideoLabel,
             )
         }
         checkStall(position, exoPlayer.playbackState)
@@ -638,7 +645,7 @@ class PlaybackController(context: Context) {
 
     private fun updateTracks() {
         val tracks = exoPlayer.currentTracks
-        val video = linkedSetOf<Int>()
+        val video = linkedMapOf<Int, Int>()
         val audio = mutableListOf<TrackChoice>()
         val text = mutableListOf<TrackChoice>()
         audioTargets.clear()
@@ -650,8 +657,12 @@ class PlaybackController(context: Context) {
             when (group.type) {
                 C.TRACK_TYPE_VIDEO -> {
                     for (index in 0 until group.length) {
-                        val height = group.getTrackFormat(index).height
-                        if (height > 0) video += height
+                        val format = group.getTrackFormat(index)
+                        val height = format.height
+                        if (height > 0) {
+                            val width = format.width
+                            if (width > (video[height] ?: 0)) video[height] = width
+                        }
                     }
                 }
 
@@ -684,18 +695,27 @@ class PlaybackController(context: Context) {
         }
 
         val videoOptions = listOf(TrackChoice("auto", "Auto", height = null)) +
-            video.sortedDescending().map {
-                TrackChoice(id = "v:$it", label = "${it}p", height = it)
+            video.entries.sortedByDescending { it.key }.map { (height, width) ->
+                TrackChoice(
+                    id = "v:$height",
+                    label = UiText.qualityLabel(width, height),
+                    height = height,
+                )
             }
 
+        val activeFormat = exoPlayer.videoFormat
+        val activeVideoLabel = activeFormat
+            ?.takeIf { it.width > 0 || it.height > 0 }
+            ?.let { UiText.qualityLabel(it.width, it.height) }
         _snapshot.update {
             it.copy(
                 videoOptions = videoOptions,
                 audioOptions = audio,
                 textOptions = text,
+                activeVideoLabel = activeVideoLabel,
                 activeAudioId = activeAudioId,
                 activeTextId = activeTextId,
-                activeVideoHeight = exoPlayer.videoFormat?.height,
+                activeVideoHeight = activeFormat?.height,
             )
         }
     }

@@ -33,6 +33,7 @@ const SOURCE_TIMEOUTS = {
   khdhub: 25000,
   hdhub4u: 25000,
   vixsrc: 20000,
+  vaplayer: 30000,
 };
 
 const sourceTimeoutMs = (source) => SOURCE_TIMEOUTS[source] || 15000;
