@@ -3538,3 +3538,81 @@ Verified:
   source=vaplayer (Server 11) with a signed manifest URL.
 - ESLint passed on the changed web file and npm run build succeeded.
 - Forced Gradle recompilation of :core, :mobile and :tv succeeded.
+
+================================================================================
+Date: Fri Jan 01 2027
+Area: Server 11 extraction on Vercel (anti-bot challenge)
+
+Issue/Feature:
+When Server 11 extraction ran on Vercel, the provider returned a browser
+challenge page (a slide or rotate image captcha) instead of the player page,
+so extraction failed with no stream. The challenge only appeared for cloud
+server IP addresses, not for home connections.
+
+What was changed and how it works now:
+- Added a server-side challenge solver (server/sources/vaplayer-captcha.cjs)
+  that opens the challenge, downloads the puzzle images, solves the slide
+  offset or the rotation angle by matching the piece against the background,
+  keeps the session cookie, submits the answer and fetches the real player
+  page. It uses the jpeg-js and pngjs libraries to read the images in pure
+  JavaScript, so no extra native dependency is needed on Vercel.
+- The Server 11 adapter now retries the player page with the solved session
+  cookie whenever it receives the challenge page, and records step-by-step
+  diagnostics in the server logs.
+- Extraction errors no longer expose internal diagnostics in the API response;
+  they stay in the server logs only.
+
+Files affected:
+server/sources/vaplayer-captcha.cjs (new)
+server/sources/vaplayer.cjs
+server/sources/http.cjs
+server/index.js
+package.json
+package-lock.json
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Slide and rotate captcha solves were checked live against the provider and
+  both passed verification.
+- Local adapter tests extracted a movie and a TV episode with the gate solved.
+- node --check passed on the changed server files and ESLint passed on the
+  Server 11 adapter files.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Server 11 playback through WatchAll proxy (cast tokens)
+
+Issue/Feature:
+Even after extraction worked on Vercel, playback failed with 403. The provider
+binds its normal host playback token to the visitor's IP subnet, and Vercel's
+outbound IP address changes between requests, so the proxy requests for the
+playlist and segments came from a different IP than the extraction.
+
+What was changed and how it works now:
+- Server 11 now uses the provider's own cast flow: after solving a captcha,
+  the adapter exchanges the result for a short-lived cast API token, then
+  trades that token at each stream host for a 4-hour cast token that opens the
+  stream from any IP. The returned stream URLs point to the provider's cast
+  playlists (/plac/<id>/master.m3u8?cast_token=...), which serve plain MP4
+  (fMP4) fragments through the WatchAll proxy.
+- The proxy now passes either the normal token or the cast token down to
+  same-origin child playlists and segments for the Server 11 cast paths.
+- If the cast flow is not offered, the adapter still falls back to the previous
+  normal host token behavior.
+
+Files affected:
+server/sources/vaplayer.cjs
+server/sources/vaplayer-captcha.cjs
+server/index.js
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Deployed extraction returned cast stream URLs for several movies and TV
+  episodes (including the same show across multiple episodes).
+- Deployed signed playback returned 200 for the master playlist, variant
+  playlists and audio playlist, and 206 video/mp4 byte ranges for the init
+  segment and media segments (valid MP4 headers).
+- A cast URL generated locally was fetched through the deployed Vercel proxy
+  from a different IP and played all the way to video segments with the
+  correct player referer.
+- Auto mode with the first source excluded returned Server 11 and its signed
+  manifest loaded successfully.

@@ -1149,7 +1149,6 @@ app.get("/api/extract", async (req, res) => {
         );
         return res.status(404).json({
           error: "Server 11 could not find a playable stream. Try another server list.",
-          diagnostics: vaplayerDiagnostics,
         });
       }
       await applyCorsDecision(data, { label: "vaplayer" });
@@ -1164,7 +1163,6 @@ app.get("/api/extract", async (req, res) => {
       );
       return res.status(502).json({
         error: "Server 11 could not find a playable stream. Try another server list.",
-        diagnostics: vaplayerDiagnostics,
       });
     }
   }
