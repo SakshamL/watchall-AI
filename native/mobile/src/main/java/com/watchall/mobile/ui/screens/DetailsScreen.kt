@@ -510,16 +510,16 @@ private fun EpisodeCard(
         Box(
             modifier = Modifier
                 .align(Alignment.CenterVertically)
-                .size(40.dp)
+                .size(42.dp)
                 .clip(CircleShape)
-                .background(if (selected) WatchColors.Cyan else Color.White.copy(alpha = 0.07f))
+                .background(if (selected) WatchColors.Accent else Color.White.copy(alpha = 0.08f))
                 .clickable(onClick = onPlay),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Filled.PlayArrow,
                 contentDescription = "Play ${episode.code}",
-                tint = if (selected) WatchColors.Ink else WatchColors.Text,
+                tint = Color.White,
                 modifier = Modifier.size(23.dp),
             )
         }

@@ -6,6 +6,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.util.Log
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlin.math.max
 
 data class PlaybackSnapshot(
@@ -88,6 +90,16 @@ class PlaybackController(context: Context) {
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(buildLoadControl())
         .build()
+        .also { player ->
+            // Media playback should pause for phone calls / other media apps and
+            // when headphones are unplugged, matching the web/mobile expectation.
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build()
+            player.setAudioAttributes(audioAttributes, true)
+            player.setHandleAudioBecomingNoisy(true)
+        }
 
     /**
      * Buffer budget per device class.
@@ -136,11 +148,18 @@ class PlaybackController(context: Context) {
 
     private val audioTargets = LinkedHashMap<String, Pair<Int, Int>>()
     private val textTargets = LinkedHashMap<String, Pair<Int, Int>>()
+    private val captionPreferences = CaptionPreferences(appContext)
 
     var onVariantRequested: ((Int) -> Unit)? = null
     private var currentStream: StreamResult? = null
     private var currentTitle: String = ""
     private var manualQuality: Boolean = false
+    private var preferredAudioLanguage: String = ""
+    private var audioUserSelected: Boolean = false
+    private var audioAutoSelectPending: Boolean = true
+    private var textPreference: Boolean? = null
+    private var textUserSelected: Boolean = false
+    private var textAutoSelectPending: Boolean = true
 
     /**
      * Backend origin used for the automatic proxy retry. Streams play directly
@@ -226,15 +245,26 @@ class PlaybackController(context: Context) {
         ticker = scope.launch {
             while (isActive) {
                 refreshProgress()
-                delay(500)
+                delay(250)
             }
         }
     }
 
-    fun load(stream: StreamResult, startPositionMs: Long = 0L, title: String = "") {
+    fun load(
+        stream: StreamResult,
+        startPositionMs: Long = 0L,
+        title: String = "",
+        preferredAudioLanguage: String = "",
+    ) {
         currentStream = stream
         currentTitle = title
         manualQuality = false
+        this.preferredAudioLanguage = preferredAudioLanguage.trim()
+        audioUserSelected = false
+        audioAutoSelectPending = this.preferredAudioLanguage.isNotBlank()
+        textPreference = captionPreferences.loadEnabled()
+        textUserSelected = false
+        textAutoSelectPending = textPreference != false
         audioTargets.clear()
         textTargets.clear()
         proxyFallbackTried = false
@@ -247,8 +277,11 @@ class PlaybackController(context: Context) {
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textPreference == false)
             .setMaxVideoSize(4096, autoMaxHeight())
+        if (this.preferredAudioLanguage.isNotBlank()) {
+            builder.setPreferredAudioLanguage(this.preferredAudioLanguage)
+        }
         if (deviceSupportsHevc()) {
             builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264)
         } else {
@@ -315,7 +348,9 @@ class PlaybackController(context: Context) {
                 .setMimeType(mime)
                 .setLanguage(caption.language.takeIf { it.isNotBlank() })
                 .setLabel(caption.label)
-                .setSelectionFlags(if (caption.language.isBlank()) 0 else C.SELECTION_FLAG_DEFAULT)
+                // Never mark a server caption as DEFAULT: ExoPlayer would
+                // auto-select the first track (often Gujarati on Vidly) even
+                // when English is available or captions are explicitly off.
                 .build()
         }
         if (subtitles.isNotEmpty()) {
@@ -330,7 +365,7 @@ class PlaybackController(context: Context) {
             )
             .build()
 
-        if (subtitles.isNotEmpty()) {
+        if (subtitles.isNotEmpty() && textPreference != false) {
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .build()
@@ -518,17 +553,19 @@ class PlaybackController(context: Context) {
     }
 
     fun setSpeed(speed: Float) {
-        exoPlayer.setPlaybackSpeed(speed.coerceIn(0.5f, 2f))
-        _snapshot.update { it.copy(speed = speed) }
+        val clamped = speed.coerceIn(0.25f, 2f)
+        exoPlayer.setPlaybackSpeed(clamped)
+        _snapshot.update { it.copy(speed = clamped) }
     }
 
     fun setVideoQuality(height: Int?) {
         if (height != null) {
-            val variant = currentStream?.allVariants?.firstOrNull {
-                it.type == "mp4" && it.quality == height && currentStream!!.allVariants.size > 1
+            val stream = currentStream
+            val variant = stream?.allVariants?.firstOrNull {
+                it.type == "mp4" && it.quality == height && (stream.allVariants.size > 1)
             }
-            if (variant != null) {
-                val index = currentStream!!.allVariants.indexOf(variant)
+            if (stream != null && variant != null) {
+                val index = stream.allVariants.indexOf(variant)
                 if (index >= 0) {
                     manualQuality = true
                     onVariantRequested?.invoke(index)
@@ -564,30 +601,67 @@ class PlaybackController(context: Context) {
 
     fun setAudioTrack(id: String) {
         val target = audioTargets[id] ?: return
-        val group = exoPlayer.currentTracks.groups.getOrNull(target.first) ?: return
-        val builder = exoPlayer.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, target.second))
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-        exoPlayer.trackSelectionParameters = builder.build()
-        updateTracks()
+        audioUserSelected = true
+        audioAutoSelectPending = false
+        selectAudioTarget(target)
     }
 
     fun setTextTrack(id: String?) {
         if (id == null) {
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
-            updateTracks()
+            textUserSelected = true
+            textAutoSelectPending = false
+            textPreference = false
+            captionPreferences.saveEnabled(false)
+            disableTextTracks()
             return
         }
         val target = textTargets[id] ?: return
+        textUserSelected = true
+        textAutoSelectPending = false
+        textPreference = true
+        captionPreferences.saveEnabled(true)
+        selectTextTarget(target)
+    }
+
+    private fun selectAudioTarget(target: Pair<Int, Int>) {
         val group = exoPlayer.currentTracks.groups.getOrNull(target.first) ?: return
+        if (target.second !in 0 until group.length) return
+        val builder = exoPlayer.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, target.second))
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        group.getTrackFormat(target.second).language
+            ?.takeIf { it.isNotBlank() }
+            ?.let { builder.setPreferredAudioLanguage(it) }
+        exoPlayer.trackSelectionParameters = builder.build()
+        updateTracks()
+    }
+
+    private fun disableTextTracks() {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
+        updateTracks()
+    }
+
+    private fun selectTextTarget(target: Pair<Int, Int>) {
+        val group = exoPlayer.currentTracks.groups.getOrNull(target.first) ?: return
+        if (target.second !in 0 until group.length) return
+        val format = group.getTrackFormat(target.second)
         val builder = exoPlayer.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, target.second))
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setPreferredTextLanguage(group.getTrackFormat(target.second).language)
+        format.language?.takeIf { it.isNotBlank() }?.let { builder.setPreferredTextLanguage(it) }
         exoPlayer.trackSelectionParameters = builder.build()
         updateTracks()
+    }
+
+    /** Defers a track switch until after the current onTracksChanged callback returns. */
+    private fun scheduleTrackChange(block: () -> Unit) {
+        scope.launch {
+            yield()
+            block()
+        }
     }
 
     fun currentPositionMs(): Long = exoPlayer.currentPosition
@@ -702,6 +776,58 @@ class PlaybackController(context: Context) {
                     height = height,
                 )
             }
+
+        // Pick the intended audio language once tracks are known. Manifests
+        // often mark an unrelated dub (e.g. Gujarati) as the default track, so
+        // we explicitly override with the title's original language, falling
+        // back to English when the original is not offered. A manual choice in
+        // the Audio sheet always wins.
+        if (audioAutoSelectPending && !audioUserSelected && audio.isNotEmpty()) {
+            val preferred = audio.firstOrNull {
+                languageMatches(it.language, it.label, preferredAudioLanguage)
+            } ?: if (preferredAudioLanguage.isNotBlank()) {
+                audio.firstOrNull { languageMatches(it.language, it.label, "en") }
+            } else {
+                null
+            }
+            if (preferred != null) {
+                audioAutoSelectPending = false
+                if (activeAudioId != preferred.id) {
+                    val target = audioTargets[preferred.id]
+                    if (target != null) scheduleTrackChange { selectAudioTarget(target) }
+                }
+            } else if (preferredAudioLanguage.isNotBlank()) {
+                // No track in the requested language or English; leave the
+                // source default alone and stop retrying on every update.
+                audioAutoSelectPending = false
+            }
+        }
+
+        // Subtitles: default to English whenever an English track exists.
+        // User "Off" persists as false; an explicit on preference picks English
+        // or falls back to the first track.
+        if (textAutoSelectPending && !textUserSelected) {
+            val preference = textPreference
+            val english = text.firstOrNull { languageMatches(it.language, it.label, "en") }
+            val chosen = when {
+                preference == false -> null
+                english != null -> english
+                preference == true -> text.firstOrNull()
+                else -> null
+            }
+            if (preference == false || text.isNotEmpty()) {
+                textAutoSelectPending = false
+                val targetId = chosen?.id
+                if (targetId != null) {
+                    if (activeTextId != targetId) {
+                        val target = textTargets[targetId]
+                        if (target != null) scheduleTrackChange { selectTextTarget(target) }
+                    }
+                } else if (preference != true) {
+                    scheduleTrackChange { disableTextTracks() }
+                }
+            }
+        }
 
         val activeFormat = exoPlayer.videoFormat
         val activeVideoLabel = activeFormat

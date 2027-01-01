@@ -28,7 +28,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +63,6 @@ import com.watchall.tv.ui.components.rememberRowReveal
 import com.watchall.tv.ui.theme.TvColors
 import com.watchall.tv.ui.toPlayerRequest
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun TvHomeScreen(
@@ -81,7 +79,6 @@ fun TvHomeScreen(
     // The Play button is the first focus target on Home, so it also serves as
     // the destination for Down from the top navigation bar.
     val heroPlayFocus = contentFocus ?: fallbackFocus
-    val scope = rememberCoroutineScope()
 
     when {
         state.loading && state.feed == null -> Box(
@@ -137,7 +134,6 @@ fun TvHomeScreen(
                                 }
                             },
                             playFocus = heroPlayFocus,
-                            onPlayFocused = { scope.launch { listState.animateScrollToItem(0) } },
                         )
                     }
                 }
@@ -218,7 +214,6 @@ private fun TvHero(
     onOpenDetails: () -> Unit,
     onPlay: () -> Unit,
     playFocus: androidx.compose.ui.focus.FocusRequester?,
-    onPlayFocused: () -> Unit = {},
 ) {
     // A 16:9 hero at 320 dp leaves room for the first row to peek in, which is
     // the standard 10-foot pattern used by Prime Video and Netflix.
@@ -325,7 +320,6 @@ private fun TvHero(
                     icon = Icons.Filled.PlayArrow,
                     primary = true,
                     focusRequester = playFocus,
-                    onFocusChange = { if (it) onPlayFocused() },
                 )
                 TvActionButton(
                     label = "More info",

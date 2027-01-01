@@ -475,6 +475,44 @@ export function audioTrackMatchesLanguage(track, language) {
   );
 }
 
+/**
+ * Picks the audio track that should play automatically. The title's original
+ * language always wins; if the stream does not offer it, English is preferred
+ * over whatever track the manifest happened to mark as default (Vidly's Edge
+ * provider often defaults to Gujarati).
+ */
+export function preferredAudioTrackIndex(tracks, originalLanguage) {
+  if (!Array.isArray(tracks) || !tracks.length) return -1;
+  const requested = String(originalLanguage || "").trim();
+  if (!requested) return -1;
+  const original = tracks.findIndex((track) =>
+    audioTrackMatchesLanguage(track, requested)
+  );
+  if (original >= 0) return original;
+  return tracks.findIndex((track) => audioTrackMatchesLanguage(track, "en"));
+}
+
+/**
+ * Caption preference is tri-state:
+ *  - null  -> auto: English when available, otherwise off
+ *  - true  -> user turned captions on: English when available, otherwise first
+ *  - false -> user explicitly turned captions off
+ */
+export function captionPreferenceValue(stored) {
+  if (stored === true) return true;
+  if (stored === false) return false;
+  return null;
+}
+
+export function preferredCaptionTrackIndex(tracks, preference) {
+  if (preference === false || !Array.isArray(tracks) || !tracks.length) return -1;
+  const english = tracks.findIndex((track) =>
+    audioTrackMatchesLanguage(track, "en")
+  );
+  if (english >= 0) return english;
+  return preference === true ? 0 : -1;
+}
+
 export function hlsConfigFor(profile) {
   const constrained = profile.lowPower;
   return {

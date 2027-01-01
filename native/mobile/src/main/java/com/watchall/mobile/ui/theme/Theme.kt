@@ -13,30 +13,51 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/**
+ * WatchAll's mobile design tokens.
+ *
+ * The palette is intentionally close to a cinema screen: near-black surfaces,
+ * restrained elevated cards, crisp white type and one confident indigo accent.
+ * Teal is reserved for progress/success moments so the UI never feels rainbow.
+ */
 object WatchColors {
-    val Ink = Color(0xFF06070B)
-    val DeepInk = Color(0xFF090B12)
-    val Surface = Color(0xFF0E1119)
-    val Card = Color(0xFF141823)
-    val CardHigh = Color(0xFF1B2030)
-    val Cyan = Color(0xFF64E8FF)
-    val Teal = Color(0xFF38D7C8)
-    val Violet = Color(0xFF7C6BFF)
-    val Coral = Color(0xFFFF6B7D)
-    val Amber = Color(0xFFFFC766)
-    val Text = Color(0xFFF5F7FC)
-    val TextMuted = Color(0xFF9AA4B8)
-    val Hairline = Color(0x1FFFFFFF)
-    val Success = Color(0xFF58E0A3)
+    val Ink = Color(0xFF07080D)
+    val DeepInk = Color(0xFF040509)
+    val Surface = Color(0xFF0D0F16)
+    val SurfaceElevated = Color(0xFF12151F)
+    val Card = Color(0xFF151925)
+    val CardHigh = Color(0xFF202536)
+    val Cyan = Color(0xFF7567F8)
+    val Accent = Color(0xFF6D5DF6)
+    val AccentBright = Color(0xFF9A8CFF)
+    val AccentSoft = Color(0x266D5DF6)
+    val Teal = Color(0xFF35D3C0)
+    val Violet = Color(0xFFA78BFA)
+    val Coral = Color(0xFFFF5C73)
+    val Danger = Color(0xFFFF5C73)
+    val Amber = Color(0xFFFFC857)
+    val Text = Color(0xFFF8F9FD)
+    val TextSecondary = Color(0xFFC2C7D6)
+    val TextMuted = Color(0xFF8B93A7)
+    val TextFaint = Color(0xFF626B80)
+    val Hairline = Color(0x14FFFFFF)
+    val HairlineStrong = Color(0x24FFFFFF)
+    val Glass = Color(0xB810131C)
+    val GlassStrong = Color(0xE611141D)
+    val Scrim = Color(0x99000000)
+    val Success = Color(0xFF45D6A4)
+
+    // Backwards-compatible aliases used by older screens.
+    val Focus = AccentBright
 }
 
 private val colors = darkColorScheme(
-    primary = WatchColors.Cyan,
-    onPrimary = Color(0xFF021418),
-    primaryContainer = Color(0xFF0B3A42),
-    onPrimaryContainer = WatchColors.Cyan,
-    secondary = WatchColors.Violet,
-    onSecondary = Color.White,
+    primary = WatchColors.Accent,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFF241F55),
+    onPrimaryContainer = WatchColors.AccentBright,
+    secondary = WatchColors.Teal,
+    onSecondary = Color(0xFF031512),
     tertiary = WatchColors.Amber,
     background = WatchColors.Ink,
     onBackground = WatchColors.Text,
@@ -44,7 +65,7 @@ private val colors = darkColorScheme(
     onSurface = WatchColors.Text,
     surfaceVariant = WatchColors.Card,
     onSurfaceVariant = WatchColors.TextMuted,
-    outline = Color(0xFF3A4254),
+    outline = Color(0xFF343B4F),
     outlineVariant = WatchColors.Hairline,
     error = WatchColors.Coral,
     onError = Color.White,
@@ -52,17 +73,57 @@ private val colors = darkColorScheme(
 
 private val typography = Typography().run {
     copy(
-        displayLarge = displayLarge.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, letterSpacing = (-1.5).sp),
-        displayMedium = displayMedium.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp),
-        headlineLarge = headlineLarge.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp),
-        headlineMedium = headlineMedium.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp),
-        headlineSmall = headlineSmall.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold),
-        titleLarge = titleLarge.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold),
-        titleMedium = titleMedium.copy(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold),
-        bodyLarge = bodyLarge.copy(lineHeight = 24.sp),
-        bodyMedium = bodyMedium.copy(lineHeight = 21.sp),
-        labelLarge = labelLarge.copy(fontWeight = FontWeight.SemiBold),
-        labelMedium = labelMedium.copy(fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp),
+        displayLarge = displayLarge.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-1.8).sp,
+        ),
+        displayMedium = displayMedium.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-1.2).sp,
+        ),
+        displaySmall = displaySmall.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.8).sp,
+        ),
+        headlineLarge = headlineLarge.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.7).sp,
+        ),
+        headlineMedium = headlineMedium.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.45).sp,
+        ),
+        headlineSmall = headlineSmall.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.25).sp,
+        ),
+        titleLarge = titleLarge.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.15).sp,
+        ),
+        titleMedium = titleMedium.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.sp,
+        ),
+        titleSmall = titleSmall.copy(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.1.sp,
+        ),
+        bodyLarge = bodyLarge.copy(lineHeight = 24.sp, letterSpacing = 0.1.sp),
+        bodyMedium = bodyMedium.copy(lineHeight = 21.sp, letterSpacing = 0.1.sp),
+        bodySmall = bodySmall.copy(lineHeight = 17.sp, letterSpacing = 0.15.sp),
+        labelLarge = labelLarge.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp),
+        labelMedium = labelMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.25.sp),
+        labelSmall = labelSmall.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp),
     )
 }
 
@@ -70,8 +131,8 @@ private val shapes = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(26.dp),
-    extraLarge = RoundedCornerShape(34.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(32.dp),
 )
 
 @Composable
@@ -87,7 +148,7 @@ fun WatchAllTheme(content: @Composable () -> Unit) {
 val HeroTitleStyle = TextStyle(
     fontFamily = FontFamily.SansSerif,
     fontWeight = FontWeight.Bold,
-    fontSize = 38.sp,
-    lineHeight = 41.sp,
-    letterSpacing = (-1).sp,
+    fontSize = 40.sp,
+    lineHeight = 43.sp,
+    letterSpacing = (-1.4).sp,
 )

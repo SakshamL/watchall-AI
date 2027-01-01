@@ -415,6 +415,8 @@ data class PlayerRequest(
     val posterPath: String?,
     val backdropPath: String?,
     val originalLanguage: String,
+    /** Release/first-air year used by title-matching sources such as Server 3. */
+    val releaseYear: String = "",
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,

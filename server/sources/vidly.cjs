@@ -30,7 +30,7 @@ const { getText, request, UA } = require("./http.cjs");
 
 const BASE = (process.env.VIDLY_BASE || "https://vidly.pro").replace(/\/$/, "");
 const TIMEOUT_MS = Number(process.env.VIDLY_TIMEOUT_MS) || 9000;
-const FALLBACK_MS = Number(process.env.VIDLY_FALLBACK_MS) || 2500;
+const FALLBACK_MS = Number(process.env.VIDLY_FALLBACK_MS) || 5500;
 const MANIFEST_MS = Number(process.env.VIDLY_MANIFEST_MS) || 2500;
 const FALLBACKS_ENABLED = !/^(0|false|off|no)$/i.test(
   String(process.env.VIDLY_FALLBACKS || "1").trim()
@@ -301,21 +301,60 @@ async function resolveEdgeFallback({ tmdb, type = "movie", season, episode }) {
   return group.entries.length ? group : null;
 }
 
-const LANGUAGE_PATTERNS = [
-  ["hi", /\b(?:hi|hin|hindi)\b/i],
-  ["en", /\b(?:en|eng|english)\b/i],
-];
+const LANGUAGE_ALIASES = {
+  hi: ["hi", "hin", "hindi"],
+  en: ["en", "eng", "english"],
+  ta: ["ta", "tam", "tamil"],
+  te: ["te", "tel", "telugu"],
+  ml: ["ml", "mal", "malayalam"],
+  kn: ["kn", "kan", "kannada"],
+  bn: ["bn", "ben", "bengali"],
+  mr: ["mr", "mar", "marathi"],
+  gu: ["gu", "guj", "gujarati"],
+  pa: ["pa", "pan", "punjabi"],
+  ur: ["ur", "urd", "urdu"],
+  or: ["or", "ori", "odia", "oriya"],
+  as: ["as", "asm", "assamese"],
+  ne: ["ne", "nep", "nepali"],
+  si: ["si", "sin", "sinhala", "sinhalese"],
+  fr: ["fr", "fre", "fra", "french"],
+  es: ["es", "spa", "spanish"],
+  de: ["de", "ger", "deu", "german"],
+  ja: ["ja", "jpn", "japanese"],
+  ko: ["ko", "kor", "korean"],
+  zh: ["zh", "chi", "zho", "chinese", "mandarin"],
+  ar: ["ar", "ara", "arabic"],
+  ru: ["ru", "rus", "russian"],
+  pt: ["pt", "por", "portuguese"],
+  tr: ["tr", "tur", "turkish"],
+  id: ["id", "ind", "indonesian"],
+  th: ["th", "tha", "thai"],
+  vi: ["vi", "vie", "vietnamese"],
+};
+
+const LANGUAGE_ALIAS_LOOKUP = new Map();
+for (const [code, aliases] of Object.entries(LANGUAGE_ALIASES)) {
+  for (const alias of aliases) LANGUAGE_ALIAS_LOOKUP.set(alias, code);
+}
+
+function normalizeRequestedLanguage(value) {
+  return String(value || "").trim().toLowerCase().split(/[-_]/)[0];
+}
 
 function detectLanguages(value, target = new Set()) {
   if (!value) return target;
   const text = Array.isArray(value) ? value.join(" ") : String(value);
-  for (const [code, pattern] of LANGUAGE_PATTERNS) {
-    if (pattern.test(text)) target.add(code);
+  const tokens = text.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  for (const token of tokens) {
+    const code = LANGUAGE_ALIAS_LOOKUP.get(token);
+    if (code) target.add(code);
   }
   return target;
 }
 
-function languageRank(languages) {
+function languageRank(languages, requested = "") {
+  const wanted = normalizeRequestedLanguage(requested);
+  if (wanted && languages && languages.has(wanted)) return 4;
   const hasHindi = languages && languages.has("hi");
   const hasEnglish = languages && languages.has("en");
   if (hasHindi && hasEnglish) return 3;
@@ -350,9 +389,13 @@ function playlistTopQuality(body) {
   return top;
 }
 
-async function probeStreamLanguages(entry) {
+async function probeStreamLanguages(entry, requestedLanguage = "") {
   if (!entry || entry.type !== "hls") return;
-  const needsProbe = !entry.languages.has("hi") || !entry.languages.has("en");
+  const wanted = normalizeRequestedLanguage(requestedLanguage);
+  const needsProbe =
+    !entry.languages.has("hi") ||
+    !entry.languages.has("en") ||
+    (wanted && !entry.languages.has(wanted));
   const needsQuality = !entry.quality;
   if (!needsProbe && !needsQuality) return;
   try {
@@ -407,6 +450,11 @@ function collectStreams(data, providerLabel) {
   const streams = orderStreams(data && data.streams);
   const provider = (data && data.provider) || {};
   const label = String(provider.label || providerLabel || "").trim();
+  const providerId = String(provider.id || "").trim().toLowerCase();
+  // Prism's CDN rejects any request that carries a Referer (429), including
+  // our own proxy's default header. Mark its streams no-referer so the proxy
+  // and native player omit the header for them.
+  const noRefererProvider = providerId === "prism" || /\bprism\b/i.test(label);
   const entries = [];
   const rawStreams = [];
 
@@ -431,7 +479,7 @@ function collectStreams(data, providerLabel) {
       language: String(stream.language || "").trim(),
       // Prism uses no-referrer playback: its CDN answers 429 when a Referer is
       // attached. Signed playback URLs omit `r` for these entries.
-      noReferer: !!stream.noReferrer,
+      noReferer: !!stream.noReferrer || noRefererProvider,
       languages,
     });
     // Keep every stream here so subtitles can be read from whichever provider
@@ -442,16 +490,24 @@ function collectStreams(data, providerLabel) {
   return { label, entries, rawStreams };
 }
 
-function rankGroup(group) {
+function rankGroup(group, requestedLanguage = "") {
   const union = new Set();
   for (const entry of group.entries) {
     for (const code of entry.languages) union.add(code);
   }
-  return languageRank(union);
+  return languageRank(union, requestedLanguage);
 }
 
-async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
+async function resolveVidly({
+  tmdb,
+  type = "movie",
+  season,
+  episode,
+  lang = "",
+  originalLang = "",
+} = {}) {
   if (!/^\d{1,10}$/.test(String(tmdb || ""))) return null;
+  const requestedLanguage = normalizeRequestedLanguage(lang || originalLang);
 
   const kind = type === "tv" ? "tv" : "movie";
   const pagePath = pagePathFor({ tmdb, type: kind, season, episode });
@@ -477,7 +533,7 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
       groups.push(primaryGroup);
       // Probe the default provider while the backup providers are downloading.
       primaryProbes = Promise.all(
-        primaryGroup.entries.map((entry) => probeStreamLanguages(entry))
+        primaryGroup.entries.map((entry) => probeStreamLanguages(entry, requestedLanguage))
       );
     }
 
@@ -506,7 +562,7 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
               slots[index] = {
                 group,
                 ready: Promise.all(
-                  group.entries.map((entry) => probeStreamLanguages(entry))
+                  group.entries.map((entry) => probeStreamLanguages(entry, requestedLanguage))
                 ),
               };
             })
@@ -541,21 +597,45 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
     }).catch(() => null);
     if (edgeGroup) {
       groups.push(edgeGroup);
-      await Promise.all(edgeGroup.entries.map((entry) => probeStreamLanguages(entry)));
+      await Promise.all(
+        edgeGroup.entries.map((entry) => probeStreamLanguages(entry, requestedLanguage))
+      );
     }
   }
   if (!groups.length) return null;
 
-  // Rank servers (providers) by their combined audio languages:
-  // Hindi+English > Hindi only > English only > neither. Equal ranks keep the
-  // site's original server order, so the default provider still wins whenever
-  // it meets the best available criteria.
+  // Never silently serve an unrelated language when the requested original
+  // audio (and English) is not offered by any candidate we found. This is what
+  // kept some Hindi titles on Vidly playing a Gujarati auto-selected track.
+  if (requestedLanguage) {
+    const knownLanguages = new Set();
+    let hasKnownLanguages = false;
+    for (const group of groups) {
+      for (const entry of group.entries) {
+        if (!entry.languages.size) continue;
+        hasKnownLanguages = true;
+        for (const code of entry.languages) knownLanguages.add(code);
+      }
+    }
+    const hasUsableLanguage =
+      knownLanguages.has(requestedLanguage) || knownLanguages.has("en");
+    if (hasKnownLanguages && !hasUsableLanguage) return null;
+  }
+
+  // Rank servers (providers) by their combined audio languages: requested
+  // original language first, then Hindi+English > Hindi only > English only >
+  // neither. Equal ranks keep the site's original server order, so the default
+  // provider still wins whenever it meets the best available criteria.
   const orderedGroups = groups
-    .map((group, index) => ({ group, index, rank: rankGroup(group) }))
+    .map((group, index) => ({
+      group,
+      index,
+      rank: rankGroup(group, requestedLanguage),
+    }))
     .sort((a, b) => b.rank - a.rank || a.index - b.index)
     .map((item) => item.group);
 
-  // Within a provider, prefer the stream that carries the best audio set
+  // Within a provider, prefer the stream that carries the requested language
   // (relevant for providers that expose one file per language, like Prism).
   const candidates = [];
   for (const group of orderedGroups) {
@@ -563,7 +643,7 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
       .map((entry, index) => ({
         entry,
         index,
-        rank: languageRank(entry.languages),
+        rank: languageRank(entry.languages, requestedLanguage),
       }))
       .sort((a, b) => b.rank - a.rank || a.index - b.index)
       .map((item) => item.entry);

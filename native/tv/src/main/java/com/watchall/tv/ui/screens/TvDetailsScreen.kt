@@ -38,7 +38,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,7 +76,6 @@ import com.watchall.tv.ui.components.rememberRowReveal
 import com.watchall.tv.ui.theme.TvColors
 import com.watchall.tv.ui.toPlayerRequest
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun TvDetailsScreen(
@@ -164,7 +162,6 @@ private fun TvDetailsContent(
     val details = state.details!!
     val selectedEpisode = state.currentEpisode
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
 
     val watchLabel = when {
         details.mediaType == MediaType.TV && selectedEpisode != null -> "Play ${selectedEpisode.code}"
@@ -198,7 +195,6 @@ private fun TvDetailsContent(
                     },
                     onToggleWatchlist = onToggleWatchlist,
                     playFocus = playFocus,
-                    onPlayFocused = { scope.launch { listState.animateScrollToItem(0) } },
                     enabled = details.mediaType == MediaType.MOVIE || selectedEpisode != null,
                 )
             }
@@ -343,7 +339,6 @@ private fun TvDetailsHero(
     onWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
     playFocus: FocusRequester,
-    onPlayFocused: () -> Unit = {},
     enabled: Boolean,
 ) {
     BoxWithConstraints(
@@ -497,7 +492,6 @@ private fun TvDetailsHero(
                         focusRequester = playFocus,
                         bringIntoViewOnFocus = false,
                         enabled = enabled,
-                        onFocusChange = { if (it) onPlayFocused() },
                     )
                     TvActionButton(
                         label = if (watchlisted) "In My List" else "Add to My List",

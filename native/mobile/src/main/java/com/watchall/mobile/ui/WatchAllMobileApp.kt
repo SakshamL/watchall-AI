@@ -6,14 +6,30 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Explore
@@ -40,9 +56,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.watchall.core.WatchAllGraph
 import com.watchall.core.data.HomeRow
 import com.watchall.core.data.MediaType
@@ -211,31 +233,10 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
                     containerColor = WatchColors.Ink,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     bottomBar = {
-                        NavigationBar(
-                            containerColor = WatchColors.Ink,
-                            tonalElevation = 0.dp,
-                        ) {
-                            RootTab.entries.forEach { item ->
-                                NavigationBarItem(
-                                    selected = tab == item,
-                                    onClick = { tab = item },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (tab == item) item.selectedIcon else item.icon,
-                                            contentDescription = item.label,
-                                        )
-                                    },
-                                    label = { Text(item.label) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = WatchColors.Ink,
-                                        selectedTextColor = WatchColors.Cyan,
-                                        indicatorColor = WatchColors.Cyan,
-                                        unselectedIconColor = WatchColors.TextMuted,
-                                        unselectedTextColor = WatchColors.TextMuted,
-                                    ),
-                                )
-                            }
-                        }
+                        WatchBottomBar(
+                            selected = tab,
+                            onSelect = { tab = it },
+                        )
                     },
                 ) { innerPadding ->
                     Box(
@@ -288,6 +289,80 @@ fun WatchAllMobileApp(graph: WatchAllGraph) {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchBottomBar(
+    selected: RootTab,
+    onSelect: (RootTab) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(WatchColors.DeepInk)
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(WatchColors.GlassStrong)
+                .border(1.dp, WatchColors.Hairline, RoundedCornerShape(24.dp))
+                .padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            RootTab.entries.forEach { tab ->
+                val active = tab == selected
+                val pillColor by animateColorAsState(
+                    targetValue = if (active) WatchColors.Accent.copy(alpha = 0.18f) else Color.Transparent,
+                    animationSpec = tween(220),
+                    label = "nav-pill",
+                )
+                val contentColor by animateColorAsState(
+                    targetValue = if (active) WatchColors.Text else WatchColors.TextMuted,
+                    animationSpec = tween(220),
+                    label = "nav-content",
+                )
+                val scale by animateFloatAsState(
+                    targetValue = if (active) 1.035f else 1f,
+                    animationSpec = tween(220),
+                    label = "nav-scale",
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .scale(scale)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(pillColor)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onSelect(tab) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = if (active) tab.selectedIcon else tab.icon,
+                        contentDescription = tab.label,
+                        tint = contentColor,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Text(
+                        text = tab.label,
+                        color = contentColor,
+                        fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
                 }
             }
         }

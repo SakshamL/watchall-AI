@@ -88,6 +88,7 @@ const signedEntry = (item) =>
 const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
   const signed = signedManifest(data);
   const needsProxy = !!data.forceProxy || forceProxy;
+  const primaryNoReferer = !!data.primaryNoReferer;
   const raw = [
     ...(Array.isArray(data.candidates) ? data.candidates : []),
     ...(Array.isArray(data.streams) ? data.streams : []),
@@ -97,6 +98,8 @@ const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
   const push = (url, extra = {}) => {
     if (typeof url !== "string" || !url) return;
     if (candidates.some((item) => item.url === url)) return;
+    const proxyReferer =
+      extra.referer !== undefined ? extra.referer : data.referer || "";
     candidates.push({
       url,
       type: extra.type || data.type,
@@ -105,7 +108,7 @@ const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
       label: extra.label || "",
       verified: extra.verified !== false,
       forceProxy: !!extra.forceProxy,
-      referer: extra.forceProxy ? data.referer || "" : "",
+      referer: extra.forceProxy ? proxyReferer : "",
     });
   };
   // Try a CDN URL directly first, then immediately fall back to its signed
@@ -122,14 +125,26 @@ const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
 
   // Primary source: signed manifest when the backend is required, direct CDN
   // otherwise (fastest path, still a single request from click to first byte).
-  if (needsProxy) {
-    push(signed || data.streamUrl, { verified: true });
+  // No-referer streams (Vidly/Prism) cannot be loaded direct in a browser: the
+  // browser always attaches our own origin as Referer and the CDN answers 429.
+  // The signed playback URL omits `r`, so the backend proxy sends no Referer.
+  if (needsProxy || primaryNoReferer) {
+    if (signed) {
+      push(signed, { verified: true });
+    } else {
+      push(data.streamUrl, {
+        verified: true,
+        forceProxy: needsProxy,
+        referer: primaryNoReferer ? "" : data.referer || "",
+      });
+    }
   } else {
     pushDirectWithFallback(data.streamUrl, { verified: true }, signed);
   }
 
   raw.forEach((item) => {
     const itemSigned = signedEntry(item);
+    const itemNoReferer = !!item.noReferer;
     const itemMeta = {
       type: item.type || data.type,
       quality: item.quality || item.height,
@@ -137,9 +152,18 @@ const sourceForData = (data, { server = null, forceProxy = false } = {}) => {
       label: item.label,
       verified: item.verified,
       forceProxy: needsProxy && !itemSigned,
+      referer: itemNoReferer ? "" : data.referer || "",
     };
-    if (needsProxy) {
-      push(itemSigned || item.url, itemMeta);
+    if (needsProxy || itemNoReferer) {
+      if (itemSigned) {
+        push(itemSigned, itemMeta);
+      } else {
+        push(item.url, {
+          ...itemMeta,
+          forceProxy: true,
+          referer: itemNoReferer ? "" : data.referer || "",
+        });
+      }
     } else {
       pushDirectWithFallback(item.url, itemMeta, itemSigned);
     }

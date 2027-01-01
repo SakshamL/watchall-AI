@@ -2,6 +2,7 @@ package com.watchall.tv.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -359,9 +360,13 @@ private fun TvTopNav(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
-                .background(TvColors.DeepInk)
-                .padding(horizontal = 30.dp)
+                .height(68.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xF205060B), Color(0xD907080D), Color(0x0007080D)),
+                    ),
+                )
+                .padding(horizontal = 42.dp)
                 // Explicit Down handling is deterministic: the selected tab
                 // always jumps to the page's primary focus target. If that
                 // target is not attached yet (a first-load skeleton, for
@@ -377,65 +382,74 @@ private fun TvTopNav(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TvBrand()
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(22.dp))
             Box(
                 Modifier
                     .width(1.dp)
-                    .height(18.dp)
+                    .height(22.dp)
                     .background(Color.White.copy(alpha = 0.12f)),
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(16.dp))
             TvTab.entries.forEach { item ->
                 val isSelected = item == selected
                 TvFocusable(
                     onClick = { onSelect(item) },
-                    modifier = Modifier.height(32.dp),
-                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(42.dp),
+                    shape = RoundedCornerShape(13.dp),
                     focusRequester = focusRequesters.getValue(item),
                     downFocusRequester = contentFocusRequester,
-                    scaleOnFocus = 1.02f,
-                    containerColor = if (isSelected) {
-                        TvColors.Cyan.copy(alpha = 0.10f)
-                    } else {
-                        Color.Transparent
-                    },
+                    scaleOnFocus = 1.045f,
+                    containerColor = if (isSelected) TvColors.AccentSoft else Color.Transparent,
                     focusedContainerColor = TvColors.CardHigh,
+                    borderColor = if (isSelected) TvColors.Accent.copy(alpha = 0.28f) else Color.Transparent,
+                    focusBorderColor = TvColors.AccentBright.copy(alpha = 0.85f),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .padding(horizontal = 11.dp),
+                            .padding(horizontal = 15.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             imageVector = if (isSelected) item.selectedIcon else item.icon,
                             contentDescription = null,
-                            tint = if (isSelected) TvColors.Cyan else TvColors.TextMuted,
-                            modifier = Modifier.size(15.dp),
+                            tint = if (isSelected) TvColors.AccentBright else TvColors.TextMuted,
+                            modifier = Modifier.size(17.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             text = item.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isSelected) TvColors.Cyan else TvColors.TextMuted,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) TvColors.Text else TvColors.TextMuted,
                         )
                     }
                 }
-                Spacer(Modifier.width(3.dp))
+                Spacer(Modifier.width(5.dp))
             }
             Spacer(Modifier.weight(1f))
-            Text(
-                text = "PRIVATE · AD-FREE",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 12.sp),
-                color = TvColors.TextMuted.copy(alpha = 0.45f),
-                letterSpacing = 1.1.sp,
-            )
+            Box(
+                modifier = Modifier
+                    .background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(999.dp))
+                    .border(1.dp, TvColors.Hairline, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 13.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = "CINEMA  ·  AD-FREE",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 12.sp),
+                    color = TvColors.TextMuted.copy(alpha = 0.72f),
+                    letterSpacing = 1.25.sp,
+                )
+            }
         }
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(Color.White.copy(alpha = 0.07f)),
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color.Transparent, Color.White.copy(alpha = 0.09f), Color.Transparent),
+                    ),
+                ),
         )
     }
 }

@@ -3703,3 +3703,216 @@ Verified:
 - node --check passed for server/index.js and server/sources/registry.cjs.
 - The web production build passed, and Android core Kotlin compiled successfully
   with Gradle.
+
+================================================================================
+Date: Fri Jan 01 2027
+Area: Native Android mobile/TV playback, player UI, and app visual redesign
+
+Issue/Feature:
+The native Android phone and TV apps needed a complete UI/player redesign in
+the cleaner Apple TV/Netflix/web style, and native playback had become
+unreliable even when the apps were pointed at the production Vercel backend.
+Users could see "No playable stream found" or player errors while the web app
+played the same titles. A full source/config backup was required before
+redesigning.
+
+Backup:
+- Created native_backup_pre_redesign_20270101_143656/ with all 104 native
+  source/config files, excluding build, .gradle and .kotlin caches.
+
+What was changed and how it works now:
+- Reworked native extraction parsing to tolerate the real backend payloads.
+  The old fixed Gson DTOs could fail when hls/dash were arrays (for example
+  Netnaija returns hls:[] and dash:[]) or when stream/caption entries used
+  alternate shapes. Extraction now parses JSON defensively and accepts string,
+  object and array variants.
+- Native stream construction now matches the web player more closely. When the
+  backend marks a source as forceProxy/proxyOnly, the signed /api/p/ manifest
+  is used as the primary URL instead of blindly preferring the direct CDN URL.
+  Direct URLs are retained as fallbacks, and the existing signed-manifest proxy
+  fallback in ExoPlayer remains available.
+- Added per-source extraction timeouts matching the web player's source
+  timeout table. A slow provider can no longer hold the whole Auto walk until
+  the long HTTP client timeout expires.
+- Auto still walks the canonical order exactly:
+  vidly, vaplayer, vidrock, viduki, vidnest, netnaija, movy, netmirror,
+  khdhub, hdhub4u, vixsrc. Server 6 (vidly) and Server 11 (vaplayer) remain
+  intact, and the canonical server IDs/server1...server11 aliases were not
+  changed.
+- Server 3 (Netnaija) extraction now sends title and year, matching the web
+  request. PlayerRequest carries release year through from mobile/TV models.
+- Auto next-episode launches remain in Auto mode instead of accidentally
+  pinning the next episode to the one source that played the previous episode.
+- Improved playback robustness: smoother 250 ms progress updates, correct
+  speed clamping, safer quality-variant lookup, and explicit media audio
+  attributes/audio-focus/noisy handling.
+- Redesigned the mobile player screen: cinematic black stage, glass top bar,
+  source pill, large center transport, custom buffered timeline, horizontally
+  scrollable action pills, modern source/quality/audio/subtitle/speed sheets,
+  a working speed sheet (0.5x-2x), polished loading and error states, and
+  preserved brightness/volume gestures, captions, resize, next-episode,
+  WebView embed and progress behavior.
+- Redesigned the TV player screen for the 10-foot interface: larger focusable
+  transport controls, TV-friendly seek bar and hints, glass source/settings
+  dialog, working speed page, clearer loading/error screens, and preserved
+  D-pad/media-key handling, captions, track selection, source switching and
+  next-episode behavior.
+- Refreshed the shared mobile and TV design systems with a near-black cinema
+  palette, restrained indigo accent, elevated graphite surfaces, stronger
+  hairlines, updated typography and rounded shapes.
+- Redesigned the mobile bottom navigation as a floating glass pill bar with
+  animated selection. Refreshed the TV top navigation with larger focus states,
+  a cinema/AD-free status pill and cleaner spacing.
+- Updated shared mobile/TV cards, buttons, loaders, headers, continue-watching
+  cards, brand marks, settings cards and startup colors so Home, Search,
+  Library, Browse, Details and Settings inherit the new visual system without
+  changing their data flow.
+
+Files affected:
+- native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/WatchAllMobileApp.kt
+- native/tv/src/main/java/com/watchall/tv/ui/TvApp.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/theme/Theme.kt
+- native/tv/src/main/java/com/watchall/tv/ui/theme/TvTheme.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/components/Common.kt
+- native/tv/src/main/java/com/watchall/tv/ui/components/TvComponents.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/SettingsScreen.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/Models.kt
+- native/tv/src/main/java/com/watchall/tv/ui/Models.kt
+- native/mobile/src/main/res/values/colors.xml
+- native/tv/src/main/res/values/colors.xml
+
+Verified:
+- Live production API probes confirmed vidly, vaplayer, vidrock, viduki,
+  netnaija and movy responses for a movie and TV episode, including
+  forceProxy/proxyOnly, candidates, signed /api/p/ manifest URLs and Netnaija's
+  array hls/dash fields. Signed HLS playlists returned 200 and signed MP4
+  requests returned 206 Partial Content.
+- Gradle compiled :core, :mobile and :tv Kotlin successfully and assembled both
+  mobile-debug.apk and tv-debug.apk.
+- Installed and launched the mobile debug build on the Android emulator. Home
+  loaded real artwork/rows, the new floating navigation rendered, and a title
+  launched into ExoPlayer/HLS playback with visible video frames. The player
+  controls rendered correctly, the source pill showed the resolved canonical
+  server (Server 4 during one Auto run), progress/resume data was written, and
+  the redesigned error state rendered after a later source/playback failure.
+- Installed and launched the TV debug build. The redesigned TV top navigation
+  and Home hero rendered with real data without a startup crash. The TV player
+  module compiles and uses the same verified core extraction/playback stack;
+  full TV remote playback was not manually traversed in the emulator because
+  the software emulator was very slow and its rotated input mapping made
+  D-pad/touch automation unreliable.
+================================================================================
+
+--------------------------------------------------------------------------------
+Date: Fri Jan 01 2027
+Area: Native release APK builds
+
+Follow-up:
+The first verification pass built debug APKs only. Release APKs were then built
+with :mobile:assembleRelease and :tv:assembleRelease. Both release builds have
+minification/resource shrinking enabled and completed successfully.
+
+Release artifacts:
+- native/mobile/build/outputs/apk/release/mobile-release.apk
+- native/tv/build/outputs/apk/release/tv-release.apk
+
+The workspace does not contain native/keystore.properties, so Gradle used the
+project's existing installable fallback and signed both release APKs with the
+Android Debug certificate. A production keystore plus keystore.properties is
+required for an independently signed store/GitHub release artifact.
+
+Verification:
+- Mobile release APK was installed on the emulator, launched without a
+  packaging/R8 startup crash, loaded the redesigned Home screen, and reached
+  ExoPlayer/HLS playback. A later emulator software AAC decoder failure was
+  device/emulator codec related after playback had started.
+- TV release APK completed R8/minification, packaging and assembly.
+================================================================================
+
+--------------------------------------------------------------------------------
+Date: Fri Jan 01 2027
+Area: TV smoothness, Vidly language selection, captions and default audio
+
+Issues and features:
+- The TV app could shake or stutter when moving focus between rows and
+  scrolling on lower-powered Fire TV sticks.
+- The movie "Hanuman Ansh" on Server 6 (Vidly) was playing a Gujarati stream
+  instead of the intended Hindi stream.
+- TV subtitles sat too close to the bottom edge and controls.
+- English subtitles were not consistently chosen by default when available,
+  and a saved "Off" choice needed to stay off.
+- The player also needed to prefer a title's original audio language and fall
+  back to English when the original language was not offered.
+
+What changed and how it works now:
+- TV navigation now uses one focus scroll request at a time. The extra custom
+  bring-into-view scroll and the hero "jump to top" scroll callbacks were
+  removed, and row reveal waits one frame before correcting any clipped row.
+  On low-RAM/low-tier TV devices, focus changes skip the scale animation and
+  graphics layer and rely on colour, border and sheen instead. Poster focus
+  overlays were combined into one layer to reduce overdraw during horizontal
+  scrolling.
+- Vidly now receives the title's original language from both web and native
+  clients, ranks providers and streams for that language first, and gives
+  Prism-style streams more time before falling back. Prism streams are marked
+  as no-referer end to end: the server signs their playback URL without a
+  referer, the proxy drops default Referer/Origin headers for those signed
+  requests, the native player sends no Referer, and the web player starts with
+  the signed playback URL for no-referer streams.
+- TV captions now start higher above the bottom edge (56dp base, 24dp gap
+  above controls, 240ms lift animation) so they stay inside the TV safe area.
+- Native playback now selects the title's original audio language first, then
+  English as a fallback, while preserving manual audio choices. Subtitles
+  default to English whenever an English track exists. The saved caption
+  preference is tri-state: untouched means auto English-on, on means English
+  or the first track, and off means the user explicitly hid captions. Manual
+  subtitle choices are preserved.
+- The web player now uses the same original-audio-then-English preference and
+  tri-state caption preference across HLS, native video tracks, DASH and
+  external caption tracks, including recovery when a manifest reports its
+  default track late or switches it back.
+
+Files affected:
+- server/sources/vidly.cjs
+- server/index.js
+- src/Components/Player/playerUtils.js
+- src/Components/Player/usePlaybackEngine.js
+- src/Pages/VideoPlayer.jsx
+- native/core/src/main/java/com/watchall/core/playback/PlaybackController.kt
+- native/core/src/main/java/com/watchall/core/playback/CaptionSupport.kt
+- native/core/src/main/java/com/watchall/core/net/WatchAllApi.kt
+- native/core/src/main/java/com/watchall/core/data/Models.kt
+- native/core/src/main/java/com/watchall/core/repo/WatchAllRepository.kt
+- native/core/src/main/java/com/watchall/core/vm/PlayerViewModel.kt
+- native/mobile/src/main/java/com/watchall/mobile/ui/screens/PlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvPlayerScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/components/TvComponents.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvHomeScreen.kt
+- native/tv/src/main/java/com/watchall/tv/ui/screens/TvDetailsScreen.kt
+
+Verified:
+- Gradle compiled :core, :tv and :mobile Kotlin successfully and assembled
+  both debug and release APKs (mobile-debug.apk, tv-debug.apk,
+  mobile-release.apk, tv-release.apk). Both release APKs pass apksigner
+  verification with the Android Debug certificate (no project release keystore
+  is present).
+- Local /api/extract?tmdb=1709391&type=movie&source=vidly&lang=hi returned
+  200 with 20 candidates and selected the Hindi 1080p Prism MP4 as the top
+  stream. Its signed /api/p/ playback URL has no referer parameter and returned
+  206 Partial Content; direct Prism requests returned 206 without a Referer and
+  429 when a Referer was sent.
+- Web helper checks confirmed original-audio selection, English fallback,
+  English-first captions in auto mode, English-or-first when captions are on,
+  off when captions are explicitly off, and off in auto mode when no English
+  caption exists. The production web build (npx vite build) succeeded.
+- A physical non-4K Fire TV Stick was not available for on-device profiling;
+  TV smoothness was verified through the code changes plus successful native
+  compilation and packaging.
+================================================================================

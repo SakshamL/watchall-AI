@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  audioTrackMatchesLanguage,
+  captionPreferenceValue,
   captionsKey,
   clamp,
   codecKind,
@@ -10,6 +10,8 @@ import {
   hlsConfigFor,
   maxQualityIndex,
   parseSubtitleText,
+  preferredAudioTrackIndex,
+  preferredCaptionTrackIndex,
   prefsKey,
   proxyUrl,
   readStore,
@@ -121,13 +123,16 @@ export function usePlaybackEngine({
   const mediaIdRef = useRef(mediaId);
   const originalLanguageRef = useRef(originalLanguage);
   const audioUserSelectedRef = useRef(false);
+  const textUserSelectedRef = useRef(false);
   const pendingStartRef = useRef(Number(initialTime) || 0);
   const initialTimeRef = useRef(Number(initialTime) || 0);
   const timeRef = useRef(0);
   const attachedRef = useRef(false);
   const fatalRef = useRef(false);
   const resumeEligibleRef = useRef(true);
-  const captionsPrefRef = useRef(!!readStore(captionsKey, false));
+  const captionsPrefRef = useRef(
+    captionPreferenceValue(readStore(captionsKey, null))
+  );
   const prefsRef = useRef(null);
   const snapshotRef = useRef(null);
   const candidatesRef = useRef([]);
@@ -425,6 +430,7 @@ export function usePlaybackEngine({
 
   const setTextTrack = useCallback((index) => {
     const trackIndex = Number(index);
+    textUserSelectedRef.current = true;
     captionsPrefRef.current = trackIndex >= 0;
     writeStore(captionsKey, captionsPrefRef.current);
 
@@ -469,8 +475,12 @@ export function usePlaybackEngine({
   const toggleCaptions = useCallback(() => {
     const current = snapshotRef.current;
     if (!current || current.textTracks.length === 0) return;
-    if (current.textTrack >= 0) setTextTrack(-1);
-    else setTextTrack(0);
+    if (current.textTrack >= 0) {
+      setTextTrack(-1);
+    } else {
+      const english = preferredCaptionTrackIndex(current.textTracks, true);
+      setTextTrack(english >= 0 ? english : 0);
+    }
   }, [setTextTrack]);
 
   const goLive = useCallback(() => {
@@ -699,12 +709,18 @@ export function usePlaybackEngine({
       mode: track.mode,
     }));
     let textTrack = tracks.findIndex((track) => track.mode === "showing");
-    if (textTrack < 0 && captionsPrefRef.current && tracks.length) {
-      textTrack = 0;
-      try {
-        video.textTracks[0].mode = "showing";
-      } catch (error) {
-        void error;
+    if (!textUserSelectedRef.current) {
+      const preferred = preferredCaptionTrackIndex(
+        tracks,
+        captionsPrefRef.current
+      );
+      if (preferred >= 0) {
+        textTrack = preferred;
+        try {
+          video.textTracks[preferred].mode = "showing";
+        } catch (error) {
+          void error;
+        }
       }
     }
     patch({ textTracks: tracks, textTrack });
@@ -925,6 +941,7 @@ export function usePlaybackEngine({
     manualQualityRef.current = false;
     captionsLoadedRef.current = false;
     externalTracksRef.current = [];
+    textUserSelectedRef.current = false;
     fatalRef.current = false;
     stallWatchRef.current = {
       lastTime: 0,
@@ -991,6 +1008,7 @@ export function usePlaybackEngine({
     }
     fatalRef.current = false;
     audioUserSelectedRef.current = false;
+    textUserSelectedRef.current = false;
 
     setSnapshot((previous) => ({
       ...makeSnapshot(),
@@ -1075,19 +1093,29 @@ export function usePlaybackEngine({
               kind: track.kind,
             }))
           : [];
-        const activeText = textTracks.findIndex((track) => track.mode === "showing");
-        let textTrack = activeText;
-        if (textTrack < 0 && captionsPrefRef.current && textTracks.length) {
-          textTrack = 0;
-          video.textTracks[0].mode = "showing";
+        let textTrack = textTracks.findIndex((track) => track.mode === "showing");
+        if (!textUserSelectedRef.current) {
+          const preferred = preferredCaptionTrackIndex(
+            textTracks,
+            captionsPrefRef.current
+          );
+          textTrack = preferred;
+          if (preferred >= 0) {
+            Array.from(video.textTracks).forEach((track, index) => {
+              track.mode = index === preferred ? "showing" : "disabled";
+            });
+          } else if (textTracks.length) {
+            // Auto mode with no English caption, or an explicit Off choice:
+            // turn off any browser-default track.
+            Array.from(video.textTracks).forEach((track) => {
+              track.mode = "disabled";
+            });
+          }
         }
-        if (
-          !audioUserSelectedRef.current &&
-          originalLanguageRef.current &&
-          video.audioTracks
-        ) {
-          const match = audioTracks.findIndex((track) =>
-            audioTrackMatchesLanguage(track, originalLanguageRef.current)
+        if (!audioUserSelectedRef.current && video.audioTracks) {
+          const match = preferredAudioTrackIndex(
+            audioTracks,
+            originalLanguageRef.current
           );
           if (match >= 0) {
             Array.from(video.audioTracks).forEach((track, index) => {
@@ -1143,17 +1171,20 @@ export function usePlaybackEngine({
             kind: "audio",
           }));
           let audioTrack = hls.audioTrack ?? -1;
-          if (!audioUserSelectedRef.current && originalLanguageRef.current) {
-            const match = audioTracks.findIndex((track) =>
-              audioTrackMatchesLanguage(track, originalLanguageRef.current)
+          if (!audioUserSelectedRef.current) {
+            const preferredAudio = preferredAudioTrackIndex(
+              audioTracks,
+              originalLanguageRef.current
             );
-            if (match >= 0 && match !== hls.audioTrack) {
-              try {
-                hls.audioTrack = match;
-                audioTrack = match;
-              } catch (error) {
-                void error;
+            if (preferredAudio >= 0) {
+              if (preferredAudio !== hls.audioTrack) {
+                try {
+                  hls.audioTrack = preferredAudio;
+                } catch (error) {
+                  void error;
+                }
               }
+              audioTrack = preferredAudio;
             }
           }
           const textTracks = (hls.subtitleTracks || []).map((track, index) => ({
@@ -1166,14 +1197,32 @@ export function usePlaybackEngine({
             language: track.lang || track.attrs?.LANGUAGE,
             kind: track.attrs?.CHARACTERISTICS || "subtitles",
           }));
-          let textTrack = hls.subtitleTrack;
-          if (textTrack < 0 && captionsPrefRef.current && textTracks.length) {
-            textTrack = 0;
-            try {
-              hls.subtitleDisplay = true;
-              hls.subtitleTrack = 0;
-            } catch (error) {
-              void error;
+          let textTrack = hls.subtitleTrack ?? -1;
+          if (!textUserSelectedRef.current) {
+            const preferredText = preferredCaptionTrackIndex(
+              textTracks,
+              captionsPrefRef.current
+            );
+            if (preferredText >= 0) {
+              if (hls.subtitleTrack !== preferredText || !hls.subtitleDisplay) {
+                try {
+                  hls.subtitleDisplay = true;
+                  hls.subtitleTrack = preferredText;
+                } catch (error) {
+                  void error;
+                }
+              }
+              textTrack = preferredText;
+            } else if (textTracks.length || captionsPrefRef.current === false) {
+              if (hls.subtitleTrack >= 0 || hls.subtitleDisplay) {
+                try {
+                  hls.subtitleDisplay = false;
+                  hls.subtitleTrack = -1;
+                } catch (error) {
+                  void error;
+                }
+              }
+              textTrack = -1;
             }
           }
           patch({
@@ -1257,11 +1306,76 @@ export function usePlaybackEngine({
 
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncTracks);
         hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_, data) => {
-          patch({ audioTrack: data.id });
+          const switchedId = data?.id;
+          if (!audioUserSelectedRef.current) {
+            const audioTracks = (hls.audioTracks || []).map((track, index) => ({
+              id: index,
+              label: track.name || track.lang,
+              language: track.lang,
+              kind: "audio",
+            }));
+            const preferredAudio = preferredAudioTrackIndex(
+              audioTracks,
+              originalLanguageRef.current
+            );
+            if (preferredAudio >= 0 && preferredAudio !== switchedId) {
+              if (hls.audioTrack !== preferredAudio) {
+                try {
+                  hls.audioTrack = preferredAudio;
+                } catch (error) {
+                  void error;
+                }
+              }
+              patch({ audioTrack: preferredAudio });
+              return;
+            }
+          }
+          patch({ audioTrack: switchedId });
         });
         hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, syncTracks);
         hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, (_, data) => {
-          if (typeof data.id === "number") patch({ textTrack: data.id });
+          const switchedId = typeof data?.id === "number" ? data.id : -1;
+          if (!textUserSelectedRef.current) {
+            const textTracks = (hls.subtitleTracks || []).map((track, index) => ({
+              id: index,
+              label:
+                track.name ||
+                track.attrs?.NAME ||
+                track.lang ||
+                track.attrs?.LANGUAGE,
+              language: track.lang || track.attrs?.LANGUAGE,
+              kind: track.attrs?.CHARACTERISTICS || "subtitles",
+            }));
+            const preferredText = preferredCaptionTrackIndex(
+              textTracks,
+              captionsPrefRef.current
+            );
+            if (preferredText >= 0 && switchedId !== preferredText) {
+              if (hls.subtitleTrack !== preferredText || !hls.subtitleDisplay) {
+                try {
+                  hls.subtitleDisplay = true;
+                  hls.subtitleTrack = preferredText;
+                } catch (error) {
+                  void error;
+                }
+              }
+              patch({ textTrack: preferredText });
+              return;
+            }
+            if (preferredText < 0 && switchedId >= 0) {
+              if (hls.subtitleTrack !== -1 || hls.subtitleDisplay) {
+                try {
+                  hls.subtitleDisplay = false;
+                  hls.subtitleTrack = -1;
+                } catch (error) {
+                  void error;
+                }
+              }
+              patch({ textTrack: -1 });
+              return;
+            }
+          }
+          if (typeof data?.id === "number") patch({ textTrack: data.id });
         });
 
         hls.on(Hls.Events.ERROR, (_, data) => {
@@ -1389,35 +1503,53 @@ export function usePlaybackEngine({
               kind: "subtitles",
             }));
             const currentAudio = player.getCurrentTrackFor("audio");
+            const rawAudioTracks = player.getTracksFor("audio") || [];
             if (currentAudio) {
-              audioTrack = (player.getTracksFor("audio") || []).findIndex(
+              audioTrack = rawAudioTracks.findIndex(
                 (track) => track.index === currentAudio.index
               );
             }
-            if (!audioUserSelectedRef.current && originalLanguageRef.current) {
-              const match = audioTracks.findIndex((track) =>
-                audioTrackMatchesLanguage(track, originalLanguageRef.current)
+            if (!audioUserSelectedRef.current) {
+              const preferredAudio = preferredAudioTrackIndex(
+                audioTracks,
+                originalLanguageRef.current
               );
-              if (match >= 0) {
-                const tracks = player.getTracksFor("audio") || [];
-                const target = tracks[match];
-                if (target && currentAudio?.index !== target.index) {
-                  player.setCurrentTrack(target);
-                }
-                audioTrack = match;
+              const target = preferredAudio >= 0 ? rawAudioTracks[preferredAudio] : null;
+              if (target && currentAudio?.index !== target.index) {
+                player.setCurrentTrack(target);
               }
+              if (preferredAudio >= 0) audioTrack = preferredAudio;
             }
-            textTrack = player.getCurrentTextTrackIndex?.() ?? -1;
+            const currentText = player.getCurrentTextTrackIndex?.() ?? -1;
+            if (!textUserSelectedRef.current) {
+              const preferredText = preferredCaptionTrackIndex(
+                textTracks,
+                captionsPrefRef.current
+              );
+              if (preferredText >= 0) {
+                if (currentText !== preferredText) {
+                  try {
+                    player.setTextTrack(preferredText);
+                  } catch (error) {
+                    void error;
+                  }
+                }
+                textTrack = preferredText;
+              } else {
+                if (currentText >= 0) {
+                  try {
+                    player.setTextTrack(-1);
+                  } catch (error) {
+                    void error;
+                  }
+                }
+                textTrack = -1;
+              }
+            } else {
+              textTrack = currentText;
+            }
           } catch (error) {
             void error;
-          }
-          if (textTrack < 0 && captionsPrefRef.current && textTracks.length) {
-            textTrack = 0;
-            try {
-              player.setTextTrack(0);
-            } catch (error) {
-              void error;
-            }
           }
           patch({ qualities, audioTracks, audioTrack, textTracks, textTrack });
         };
@@ -1514,7 +1646,7 @@ export function usePlaybackEngine({
       }
       const mediaUrl = streamUrlFor(type, activeUrl, {
         forceProxy: sourceForceProxy || !!candidate?.forceProxy,
-        referer: candidate?.referer || sourceReferer,
+        referer: candidate?.referer ?? sourceReferer,
       });
       patch({ engine: type });
 

@@ -1,9 +1,12 @@
 package com.watchall.core.net
 
 import com.google.gson.Gson
-import com.google.gson.annotations.SerializedName
-import com.watchall.core.data.MediaType
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.watchall.core.data.CaptionTrack
+import com.watchall.core.data.MediaType
 import com.watchall.core.data.ServerInfo
 import com.watchall.core.data.SourceList
 import com.watchall.core.data.StreamResult
@@ -11,79 +14,20 @@ import com.watchall.core.data.StreamVariant
 import com.watchall.core.prefs.PreferencesStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.Locale
 
 class ExtractionException(
     override val message: String,
     val statusCode: Int = 0,
 ) : IOException(message)
-
-private data class ExtractResponseDto(
-    @SerializedName("streamUrl") val streamUrl: String? = null,
-    val type: String? = null,
-    val server: String? = null,
-    val referer: String? = null,
-    val source: String? = null,
-    @SerializedName("forceProxy") val forceProxy: Boolean = false,
-    @SerializedName("proxyOnly") val proxyOnly: Boolean = false,
-    @SerializedName("primaryNoReferer") val primaryNoReferer: Boolean = false,
-    @SerializedName("noReferer") val noReferer: Boolean = false,
-    @SerializedName("manifestUrl") val manifestUrl: String? = null,
-    @SerializedName("videoId") val videoId: String? = null,
-    val token: String? = null,
-    @SerializedName("expiresAt") val expiresAt: String? = null,
-    val error: String? = null,
-    val hls: String? = null,
-    val dash: String? = null,
-    val mp4: String? = null,
-    val streams: List<StreamVariantDto> = emptyList(),
-    val candidates: List<StreamCandidateDto> = emptyList(),
-    val captionsUrl: String? = null,
-    val captions: List<CaptionTrackDto> = emptyList(),
-)
-
-private data class StreamVariantDto(
-    val url: String? = null,
-    val type: String? = null,
-    val quality: Int? = null,
-    val height: Int? = null,
-    val codec: String? = null,
-    val verified: Boolean = false,
-    @SerializedName("noReferer") val noReferer: Boolean = false,
-    @SerializedName("manifestUrl") val manifestUrl: String? = null,
-)
-
-private data class StreamCandidateDto(
-    val url: String? = null,
-    val type: String? = null,
-    val quality: Int? = null,
-    val height: Int? = null,
-    val codec: String? = null,
-    val verified: Boolean = false,
-    @SerializedName("noReferer") val noReferer: Boolean = false,
-    @SerializedName("manifestUrl") val manifestUrl: String? = null,
-)
-
-private data class CaptionTrackDto(
-    val url: String? = null,
-    val src: String? = null,
-    val subtitleUrl: String? = null,
-    val captionUrl: String? = null,
-    val fileUrl: String? = null,
-    val label: String? = null,
-    val name: String? = null,
-    val title: String? = null,
-    val language: String? = null,
-    val lang: String? = null,
-    val languageCode: String? = null,
-    val locale: String? = null,
-    val format: String? = null,
-)
 
 private data class ServersResponseDto(
     val servers: List<ServerDto> = emptyList(),
@@ -98,9 +42,148 @@ private data class ServerDto(
     val upscale: Boolean = false,
 )
 
-private data class MediaInfoDto(
-    @SerializedName("contentType") val contentType: String? = null,
-)
+/**
+ * One playable URL entry from the extraction payload. The backend can return
+ * the same concept as a string, an object or an array of either, so parsing is
+ * kept deliberately tolerant instead of mapping onto fixed Gson DTOs.
+ */
+private data class ExtractEntry(
+    val url: String = "",
+    val type: String = "",
+    val quality: Int = 0,
+    val height: Int = 0,
+    val codec: String = "",
+    val verified: Boolean = true,
+    val noReferer: Boolean = false,
+    val manifestUrl: String = "",
+) {
+    val hasQuality: Boolean get() = quality > 0 || height > 0
+}
+
+private fun JsonElement?.isNullOrJsonNull(): Boolean = this == null || this.isJsonNull
+
+private fun JsonElement?.textOrNull(): String? {
+    val element = this ?: return null
+    if (element.isJsonNull) return null
+    return try {
+        if (element.isJsonPrimitive) element.asString.trim().takeIf { it.isNotEmpty() } else null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun JsonObject.text(key: String): String? = get(key).textOrNull()
+
+private fun JsonObject.bool(key: String, default: Boolean = false): Boolean {
+    val element = get(key) ?: return default
+    if (element.isJsonNull) return default
+    return try {
+        if (element.isJsonPrimitive) {
+            val primitive = element.asJsonPrimitive
+            if (primitive.isBoolean) primitive.asBoolean
+            else primitive.asString.trim().equals("true", ignoreCase = true)
+        } else {
+            default
+        }
+    } catch (_: Exception) {
+        default
+    }
+}
+
+private fun JsonObject.int(key: String): Int {
+    val element = get(key) ?: return 0
+    if (element.isJsonNull) return 0
+    return try {
+        if (element.isJsonPrimitive) {
+            val primitive = element.asJsonPrimitive
+            if (primitive.isNumber) primitive.asInt
+            else primitive.asString.trim().toDoubleOrNull()?.toInt() ?: 0
+        } else {
+            0
+        }
+    } catch (_: Exception) {
+        0
+    }
+}
+
+private fun JsonObject.array(key: String): JsonArray? {
+    val element = get(key)
+    return if (element != null && element.isJsonArray) element.asJsonArray else null
+}
+
+private fun JsonArray.entries(): List<ExtractEntry> {
+    val out = mutableListOf<ExtractEntry>()
+    fun add(raw: JsonElement?) {
+        val element = raw ?: return
+        if (element.isJsonNull) return
+        when {
+            element.isJsonPrimitive -> {
+                val url = element.asString.trim()
+                if (url.isNotEmpty()) out += ExtractEntry(url = url, type = "")
+            }
+
+            element.isJsonObject -> {
+                val obj = element.asJsonObject
+                val url = (obj.text("url") ?: obj.text("src") ?: obj.text("file") ?: "").trim()
+                if (url.isNotEmpty()) {
+                    out += ExtractEntry(
+                        url = url,
+                        type = obj.text("type") ?: "",
+                        quality = obj.int("quality"),
+                        height = obj.int("height"),
+                        codec = obj.text("codec") ?: "",
+                        verified = obj.bool("verified", default = true),
+                        noReferer = obj.bool("noReferer"),
+                        manifestUrl = obj.text("manifestUrl") ?: "",
+                    )
+                }
+            }
+
+            element.isJsonArray -> element.asJsonArray.forEach { nested -> add(nested) }
+        }
+    }
+    forEach { add(it) }
+    return out
+}
+
+/** Parses a field that may be a single URL string, an object or an array of either. */
+private fun JsonElement?.toEntries(defaultType: String = ""): List<ExtractEntry> {
+    val element = this ?: return emptyList()
+    if (element.isJsonNull) return emptyList()
+    return when {
+        element.isJsonArray -> element.asJsonArray.entries().map {
+            if (it.type.isBlank()) it.copy(type = defaultType) else it
+        }
+
+        element.isJsonObject -> {
+            val obj = element.asJsonObject
+            val url = (obj.text("url") ?: obj.text("src") ?: "").trim()
+            if (url.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(
+                    ExtractEntry(
+                        url = url,
+                        type = obj.text("type") ?: defaultType,
+                        quality = obj.int("quality"),
+                        height = obj.int("height"),
+                        codec = obj.text("codec") ?: "",
+                        verified = obj.bool("verified", default = true),
+                        noReferer = obj.bool("noReferer"),
+                        manifestUrl = obj.text("manifestUrl") ?: "",
+                    ),
+                )
+            }
+        }
+
+        element.isJsonPrimitive -> {
+            val url = element.asString.trim()
+            if (url.isEmpty()) emptyList() else listOf(ExtractEntry(url = url, type = defaultType))
+        }
+
+        else -> emptyList()
+    }
+}
 
 class WatchAllApi(
     private val preferences: PreferencesStore,
@@ -150,7 +233,7 @@ class WatchAllApi(
     }
 
     private fun proxyUrl(rawUrl: String, type: String, referer: String): String {
-        if (rawUrl.contains("/api/proxy")) return rawUrl
+        if (rawUrl.contains("/api/proxy") || rawUrl.contains("/api/p/")) return rawUrl
         return endpoint("api/proxy").newBuilder()
             .addQueryParameter("url", rawUrl)
             .addQueryParameter("type", type)
@@ -164,28 +247,6 @@ class WatchAllApi(
     /** Absolute, pre-signed playback URL from the extraction response. */
     private fun signedFor(raw: String?): String =
         raw?.trim()?.takeIf { it.isNotBlank() }?.let { resolveRelative(it) } ?: ""
-
-    /**
-     * Prefers a direct CDN URL whenever one exists. ExoPlayer can send the
-     * per-stream Referer/Origin headers itself, so CORS and referer gates that
-     * force the web player through the proxy do not require a proxy on native.
-     * The signed manifest URL is still kept on each variant as an instant
-     * failover when direct playback fails.
-     */
-    private fun playbackUrlFor(
-        resolved: String,
-        type: String,
-        signed: String,
-        referer: String,
-        forceProxy: Boolean,
-        proxyOnly: Boolean = false,
-    ): String = when {
-        proxyOnly && signed.isNotBlank() -> signed
-        resolved.isNotBlank() -> resolved
-        forceProxy && signed.isNotBlank() -> signed
-        forceProxy -> proxyUrl(resolved, type, referer)
-        else -> resolved
-    }
 
     suspend fun servers(): List<ServerInfo> = withContext(Dispatchers.IO) {
         val url = endpoint("api/servers")
@@ -214,6 +275,39 @@ class WatchAllApi(
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
         exclude: List<String> = emptyList(),
+        title: String = "",
+        year: String = "",
+        timeoutMs: Long = 15_000L,
+    ): StreamResult = try {
+        withTimeout(timeoutMs.coerceAtLeast(1_000L)) {
+            extractInternal(
+                mediaId = mediaId,
+                mediaType = mediaType,
+                source = source,
+                language = language,
+                server = server,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                exclude = exclude,
+                title = title,
+                year = year,
+            )
+        }
+    } catch (error: TimeoutCancellationException) {
+        throw ExtractionException("Request timed out.")
+    }
+
+    private suspend fun extractInternal(
+        mediaId: Int,
+        mediaType: MediaType,
+        source: SourceList,
+        language: String,
+        server: String?,
+        seasonNumber: Int?,
+        episodeNumber: Int?,
+        exclude: List<String>,
+        title: String,
+        year: String,
     ): StreamResult = withContext(Dispatchers.IO) {
         if (mediaType == MediaType.TV && !source.supportsTv) {
             throw ExtractionException("Server 2 is available for movies only.")
@@ -226,6 +320,12 @@ class WatchAllApi(
         if (language.isNotBlank()) builder.addQueryParameter("lang", language)
         if (!server.isNullOrBlank() && source == SourceList.SERVER_ONE) {
             builder.addQueryParameter("srv", server.replace(Regex("[^A-Za-z]"), ""))
+        }
+        // Server 3 matches on the canonical title and release year, exactly
+        // like the web player's extraction request.
+        if (source == SourceList.SERVER_THREE) {
+            if (title.isNotBlank()) builder.addQueryParameter("title", title)
+            if (year.isNotBlank()) builder.addQueryParameter("year", year)
         }
         // Auto mode walks the backend chain. Passing the sources that already
         // failed lets the next pass skip them and try a different provider.
@@ -252,6 +352,8 @@ class WatchAllApi(
             throw ExtractionException(message, error.statusCode)
         } catch (error: CancellationException) {
             throw error
+        } catch (error: SocketTimeoutException) {
+            throw ExtractionException("Request timed out.")
         } catch (error: IOException) {
             throw ExtractionException(
                 error.message?.takeIf { it.isNotBlank() }
@@ -259,154 +361,207 @@ class WatchAllApi(
             )
         }
 
-        val dto = gson.fromJson(body, ExtractResponseDto::class.java)
-        if (dto.error != null && dto.streamUrl.isNullOrBlank()) {
-            throw ExtractionException(dto.error)
+        val root = try {
+            JsonParser.parseString(body).asJsonObject
+        } catch (_: Exception) {
+            throw ExtractionException("The stream server sent an unexpected response.")
         }
-        val raw = dto.streamUrl?.trim().orEmpty()
-        if (raw.isBlank()) {
+
+        val error = root.text("error")
+        val rawText = root.text("streamUrl").orEmpty()
+        if (error != null && rawText.isBlank()) {
+            throw ExtractionException(error)
+        }
+        if (rawText.isBlank()) {
             throw ExtractionException("The stream server did not return a playable video.")
         }
 
-        val referer = dto.referer.orEmpty()
-        val originalUrl = resolveRelative(raw)
-        var type = normalizeType(dto.type)
-        if (type.isBlank()) type = inferType(originalUrl)
-        if (type.isBlank()) type = sniffType(originalUrl)
-        if (type.isBlank()) type = "hls"
-        val isEmbed = type == "embed"
+        val generatedId = root.text("videoId") ?: ""
+        val generatedToken = root.text("token") ?: ""
+        val generatedExpiry = root.text("expiresAt") ?: ""
+        val captionsUrl = root.text("captionsUrl")?.let { resolveRelative(it) } ?: ""
+        val referer = root.text("referer").orEmpty()
+        val originalUrl = resolveRelative(rawText)
+        val declaredType = normalizeType(root.text("type"))
+        val type = declaredType
+            .ifBlank { inferType(originalUrl) }
+            .ifBlank { sniffType(originalUrl) }
+            .ifBlank { "hls" }
+        val resolvedSource = root.text("source")?.trim().orEmpty().ifBlank { source.apiId }
+        val captions = parseCaptions(root.get("captions"), referer)
+        val serverName = root.text("server")
 
-        val primaryNoReferer = dto.primaryNoReferer || dto.noReferer
-        val variants = if (isEmbed) emptyList() else buildVariants(dto, referer, primaryNoReferer)
-        val captionsUrl = dto.captionsUrl?.let { resolveRelative(it) } ?: ""
-        val captions = dto.captions.mapNotNull { toCaptionTrack(it, referer) }
-        val signedManifest = signedFor(dto.manifestUrl)
+        if (type == "embed") {
+            return@withContext StreamResult(
+                playbackUrl = originalUrl,
+                originalUrl = originalUrl,
+                type = "embed",
+                server = serverName,
+                source = source,
+                resolvedSource = resolvedSource,
+                referer = referer,
+                variants = emptyList(),
+                variantIndex = 0,
+                captionsUrl = captionsUrl,
+                captions = captions,
+                manifestUrl = signedFor(root.text("manifestUrl")),
+                videoId = generatedId,
+                token = generatedToken,
+                expiresAt = generatedExpiry,
+                noReferer = root.bool("primaryNoReferer") || root.bool("noReferer"),
+            )
+        }
+
+        val forceProxy = root.bool("forceProxy")
+        val proxyOnly = root.bool("proxyOnly")
+        val primaryNoReferer = root.bool("primaryNoReferer") || root.bool("noReferer")
+        val signedManifest = signedFor(root.text("manifestUrl"))
+
+        val primary = ExtractEntry(
+            url = rawText,
+            type = root.text("type").orEmpty(),
+            verified = true,
+            noReferer = primaryNoReferer,
+            manifestUrl = signedManifest,
+        )
+        val candidates = root.get("candidates")?.toEntries().orEmpty()
+        val streams = root.get("streams")?.toEntries("mp4").orEmpty()
+        val dash = root.get("dash")?.toEntries("dash").orEmpty()
+        val hls = root.get("hls")?.toEntries("hls").orEmpty()
+        val mp4 = root.get("mp4")?.toEntries("mp4").orEmpty()
+
+        val variants = mutableListOf<StreamVariant>()
+        val seenOriginal = mutableSetOf<String>()
+
+        fun addEntry(entry: ExtractEntry, isPrimary: Boolean = false) {
+            val entryUrl = entry.url.trim()
+            if (entryUrl.isBlank()) return
+            val resolved = resolveRelative(entryUrl)
+            if (!seenOriginal.add(resolved)) return
+            val variantType = normalizeType(entry.type)
+                .ifBlank { inferType(resolved) }
+                .ifBlank { if (isPrimary) type else "mp4" }
+            val signed = signedFor(entry.manifestUrl)
+            val noReferer = if (isPrimary) primaryNoReferer || entry.noReferer else entry.noReferer
+            val quality = entry.quality.takeIf { it > 0 }
+                ?: entry.height.takeIf { it > 0 }
+                ?: qualityFromUrl(resolved)
+            val codec = entry.codec.ifBlank { codecFromUrl(resolved) }
+
+            fun push(playback: String) {
+                if (playback.isBlank()) return
+                if (variants.any { it.playbackUrl == playback }) return
+                variants += StreamVariant(
+                    playbackUrl = playback,
+                    originalUrl = resolved,
+                    type = variantType,
+                    quality = quality,
+                    codec = codec,
+                    verified = entry.verified,
+                    manifestUrl = signed,
+                    noReferer = noReferer,
+                )
+            }
+
+            // Mirror the web player: when the backend marks a stream as
+            // proxy-required, the pre-signed playback URL is the primary
+            // source. Keeping the direct CDN URL right after it as a fallback
+            // lets ExoPlayer recover if the backend hop is unavailable.
+            when {
+                variantType == "embed" -> push(resolved)
+                proxyOnly -> push(signed.ifBlank { proxyUrl(resolved, variantType, referer) })
+                forceProxy -> {
+                    val proxied = signed.ifBlank { proxyUrl(resolved, variantType, referer) }
+                    push(proxied)
+                    if (signed.isNotBlank() && resolved != proxied) push(resolved)
+                }
+                else -> push(resolved)
+            }
+        }
+
+        addEntry(primary, isPrimary = true)
+        candidates.forEach { addEntry(it) }
+        streams.forEach { addEntry(it) }
+        dash.forEach { addEntry(it) }
+        hls.forEach { addEntry(it) }
+        mp4.forEach { addEntry(it) }
+
+        if (variants.isEmpty()) {
+            val fallback = if (forceProxy || proxyOnly) {
+                signedManifest.ifBlank { proxyUrl(originalUrl, type, referer) }
+            } else {
+                originalUrl
+            }
+            variants += StreamVariant(
+                playbackUrl = fallback,
+                originalUrl = originalUrl,
+                type = type,
+                quality = qualityFromUrl(originalUrl),
+                codec = codecFromUrl(originalUrl),
+                verified = true,
+                manifestUrl = signedManifest,
+                noReferer = primaryNoReferer,
+            )
+        }
 
         StreamResult(
-            playbackUrl = if (isEmbed) {
-                originalUrl
-            } else {
-                playbackUrlFor(originalUrl, type, signedManifest, referer, dto.forceProxy, dto.proxyOnly)
-            },
+            playbackUrl = variants.first().playbackUrl,
             originalUrl = originalUrl,
-            type = if (isEmbed) "embed" else type,
-            server = dto.server,
+            type = type,
+            server = serverName,
             source = source,
-            resolvedSource = dto.source?.trim().orEmpty().ifBlank { source.apiId },
+            resolvedSource = resolvedSource,
             referer = referer,
             variants = variants,
             variantIndex = 0,
             captionsUrl = captionsUrl,
             captions = captions,
             manifestUrl = signedManifest,
-            videoId = dto.videoId.orEmpty(),
-            token = dto.token.orEmpty(),
-            expiresAt = dto.expiresAt.orEmpty(),
+            videoId = generatedId,
+            token = generatedToken,
+            expiresAt = generatedExpiry,
             noReferer = primaryNoReferer,
         )
     }
 
-    private fun buildVariants(
-        dto: ExtractResponseDto,
-        referer: String,
-        primaryNoReferer: Boolean,
-    ): List<StreamVariant> {
-        val list = mutableListOf<StreamVariant>()
-        fun add(
-            urlRaw: String?,
-            kind: String,
-            signedRaw: String? = null,
-            noReferer: Boolean = false,
-        ) {
-            val url = urlRaw?.trim().orEmpty()
-            if (url.isBlank()) return
-            val resolved = resolveRelative(url)
-            var type = normalizeType(kind)
-            if (type.isBlank()) type = inferType(resolved)
-            if (type.isBlank()) type = "mp4"
-            val signed = signedFor(signedRaw)
-            val candidate = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
-                originalUrl = resolved,
-                type = type,
-                quality = 0,
-                codec = "",
-                verified = true,
-                manifestUrl = signed,
-                noReferer = noReferer,
-            )
-            if (list.none { it.playbackUrl == candidate.playbackUrl }) list += candidate
-        }
-
-        // Collect every format the server returned. Candidates come first because
-        // the server already verified them against the real browser player.
-        dto.candidates.forEach { candidate ->
-            val url = candidate.url?.trim().orEmpty()
-            if (url.isBlank()) return@forEach
-            val resolved = resolveRelative(url)
-            val kind = candidate.type?.trim().orEmpty()
-            var type = normalizeType(kind)
-            if (type.isBlank()) type = inferType(resolved)
-            if (type.isBlank()) type = "mp4"
-            val signed = signedFor(candidate.manifestUrl)
-            val variant = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
-                originalUrl = resolved,
-                type = type,
-                quality = candidate.quality ?: candidate.height ?: qualityFromUrl(resolved),
-                codec = candidate.codec ?: codecFromUrl(resolved),
-                verified = candidate.verified,
-                manifestUrl = signed,
-                noReferer = candidate.noReferer,
-            )
-            if (list.none { it.playbackUrl == variant.playbackUrl }) list += variant
-        }
-
-        add(dto.dash, "dash", noReferer = primaryNoReferer)
-        add(dto.hls, "hls", noReferer = primaryNoReferer)
-        dto.streams.forEach { stream ->
-            val url = stream.url?.trim().orEmpty()
-            if (url.isBlank()) return@forEach
-            val resolved = resolveRelative(url)
-            val type = normalizeType(stream.type?.trim().orEmpty()).ifBlank { inferType(resolved).ifBlank { "mp4" } }
-            val signed = signedFor(stream.manifestUrl)
-            val variant = StreamVariant(
-                playbackUrl = playbackUrlFor(resolved, type, signed, referer, dto.forceProxy, dto.proxyOnly),
-                originalUrl = resolved,
-                type = type,
-                quality = stream.quality ?: stream.height ?: qualityFromUrl(resolved),
-                codec = stream.codec ?: codecFromUrl(resolved),
-                verified = true,
-                manifestUrl = signed,
-                noReferer = stream.noReferer,
-            )
-            if (list.none { it.playbackUrl == variant.playbackUrl }) list += variant
-        }
-        add(dto.mp4, "mp4", noReferer = primaryNoReferer)
-        add(dto.streamUrl, dto.type ?: "", dto.manifestUrl, noReferer = primaryNoReferer)
-
-        // Fill quality/codec labels for candidates that lacked them.
-        return list.map { variant ->
-            variant.copy(
-                quality = if (variant.quality > 0) variant.quality else qualityFromUrl(variant.originalUrl),
-                codec = variant.codec.ifBlank { codecFromUrl(variant.originalUrl) },
+    private fun parseCaptions(raw: JsonElement?, referer: String): List<CaptionTrack> {
+        val element = raw ?: return emptyList()
+        if (element.isJsonNull || !element.isJsonArray) return emptyList()
+        val out = mutableListOf<CaptionTrack>()
+        element.asJsonArray.forEach { item ->
+            if (item == null || item.isJsonNull) return@forEach
+            if (item.isJsonPrimitive) {
+                val raw = item.asString.trim()
+                if (raw.isNotBlank()) {
+                    val resolved = resolveRelative(raw)
+                    out += CaptionTrack(
+                        url = resolved,
+                        label = "Subtitles",
+                        language = "",
+                        format = if (resolved.substringBefore('?').endsWith(".srt", true)) "srt" else "vtt",
+                    )
+                }
+                return@forEach
+            }
+            if (!item.isJsonObject) return@forEach
+            val obj = item.asJsonObject
+            val raw = (obj.text("url") ?: obj.text("src") ?: obj.text("subtitleUrl")
+                ?: obj.text("captionUrl") ?: obj.text("fileUrl") ?: "").trim()
+            if (raw.isBlank()) return@forEach
+            val resolved = resolveRelative(raw)
+            val label = obj.text("label") ?: obj.text("name") ?: obj.text("title") ?: "Subtitles"
+            val language = obj.text("language") ?: obj.text("lang")
+                ?: obj.text("languageCode") ?: obj.text("locale") ?: ""
+            val format = obj.text("format")
+                ?: if (resolved.substringBefore('?').endsWith(".srt", true)) "srt" else "vtt"
+            out += CaptionTrack(
+                url = resolved,
+                label = label,
+                language = language,
+                format = format,
             )
         }
-    }
-
-    private fun toCaptionTrack(dto: CaptionTrackDto, referer: String): CaptionTrack? {
-        val raw = (dto.url ?: dto.src ?: dto.subtitleUrl ?: dto.captionUrl ?: dto.fileUrl)?.trim().orEmpty()
-        if (raw.isBlank()) return null
-        val resolved = resolveRelative(raw)
-        val label = dto.label ?: dto.name ?: dto.title ?: "Subtitles"
-        val language = dto.language ?: dto.lang ?: dto.languageCode ?: dto.locale ?: ""
-        val format = dto.format ?: if (resolved.substringBefore('?').endsWith(".srt", true)) "srt" else "vtt"
-        return CaptionTrack(
-            url = resolved,
-            label = label,
-            language = language,
-            format = format,
-        )
+        return out
     }
 
     private fun qualityFromUrl(value: String): Int {
@@ -434,8 +589,8 @@ class WatchAllApi(
 
     private fun parseExtractionError(body: String): String {
         return try {
-            val value = gson.fromJson(body, ExtractResponseDto::class.java)?.error
-            value?.takeIf { it.isNotBlank() }
+            val root = JsonParser.parseString(body).asJsonObject
+            root.text("error")?.takeIf { it.isNotBlank() }
                 ?: "This server list could not find a playable stream. Try another list."
         } catch (_: Exception) {
             "This server list could not find a playable stream. Try another list."
@@ -468,8 +623,8 @@ class WatchAllApi(
                 .addQueryParameter("url", url)
                 .build()
             val body = backendHttpClient.getText(infoUrl)
-            val info = gson.fromJson(body, MediaInfoDto::class.java)
-            val contentType = info?.contentType.orEmpty().lowercase(Locale.ROOT)
+            val root = JsonParser.parseString(body).asJsonObject
+            val contentType = root.text("contentType").orEmpty().lowercase(Locale.ROOT)
             when {
                 contentType.contains("mpegurl") || contentType.contains("m3u8") -> "hls"
                 contentType.contains("dash+xml") || contentType.contains("mpd") -> "dash"

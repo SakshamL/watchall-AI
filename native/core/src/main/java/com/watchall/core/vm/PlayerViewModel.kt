@@ -10,6 +10,7 @@ import com.watchall.core.data.ResumeEntry
 import com.watchall.core.data.ServerInfo
 import com.watchall.core.data.SourceList
 import com.watchall.core.data.StreamResult
+import com.watchall.core.net.ExtractionException
 import com.watchall.core.repo.WatchAllRepository
 import com.watchall.core.util.UiText
 import kotlinx.coroutines.CancellationException
@@ -28,6 +29,26 @@ private const val WATCHED_THRESHOLD = 0.90f
  * chain omits Viduki/Vidnest.
  */
 private val AUTO_CHAIN = SourceList.autoOrder.map { it.apiId }
+
+/**
+ * Per-source extraction budget, matching the web player's SOURCE_TIMEOUTS.
+ * Without this a single slow provider could hold up the whole Auto walk for
+ * the full HTTP client timeout while faster sources were still waiting.
+ */
+private fun sourceTimeoutMs(source: SourceList): Long = when (source) {
+    SourceList.VIDLY -> 30_000L
+    SourceList.VAPLAYER -> 30_000L
+    SourceList.VIDROCK -> 18_000L
+    SourceList.MOVY -> 18_000L
+    SourceList.SERVER_ONE -> 45_000L
+    SourceList.SERVER_TWO -> 35_000L
+    SourceList.NETMIRROR -> 15_000L
+    SourceList.SERVER_THREE -> 20_000L
+    SourceList.KHDHUB -> 25_000L
+    SourceList.HDHUB4U -> 25_000L
+    SourceList.VIXSRC -> 20_000L
+    SourceList.AUTO -> 60_000L
+}
 
 data class SourceFailure(
     val title: String,
@@ -145,9 +166,17 @@ class PlayerViewModel(
 
     fun nextEpisodeRequest(): PlayerRequest? {
         val next = _state.value.nextEpisode ?: return null
-        val source = _state.value.activeSource
-            ?: request.initialSource.takeUnless { it == SourceList.AUTO }
-            ?: SourceList.AUTO
+        val current = _state.value
+        // Auto must stay Auto across episodes. The concrete source that played
+        // the previous episode is only a resolution detail; forcing the next
+        // episode onto it would skip the canonical Auto traversal if that source
+        // does not carry the next episode.
+        val source = when {
+            current.sourceList == SourceList.AUTO || request.initialSource == SourceList.AUTO ->
+                SourceList.AUTO
+            else ->
+                current.activeSource ?: request.initialSource
+        }
         return request.copy(
             seasonNumber = next.seasonNumber,
             episodeNumber = next.episodeNumber,
@@ -457,8 +486,6 @@ class PlayerViewModel(
             startPositionMs = startAt,
             notice = notice,
         )
-        if (nextSource == SourceList.AUTO) startAutoProgress()
-
         extractionJob = viewModelScope.launch {
             try {
                 val successful: Pair<SourceList, StreamResult> = if (nextSource == SourceList.AUTO) {
@@ -470,6 +497,9 @@ class PlayerViewModel(
                     var lastError: Exception? = null
                     var result: Pair<SourceList, StreamResult>? = null
                     for (candidate in order) {
+                        _state.value = _state.value.copy(
+                            loadingMessage = "Checking ${UiText.sourceName(candidate.apiId)}…",
+                        )
                         try {
                             val candidateStream = repository.extract(
                                 mediaId = request.mediaId,
@@ -478,6 +508,9 @@ class PlayerViewModel(
                                 language = request.originalLanguage,
                                 seasonNumber = request.seasonNumber,
                                 episodeNumber = request.episodeNumber,
+                                title = request.title,
+                                year = request.releaseYear,
+                                timeoutMs = sourceTimeoutMs(candidate),
                             )
                             result = candidate to candidateStream
                             break
@@ -487,7 +520,14 @@ class PlayerViewModel(
                             lastError = error
                         }
                     }
-                    result ?: throw (lastError ?: IllegalStateException("No server could find a playable stream."))
+                    result ?: throw ExtractionException(
+                        "None of the available servers returned a playable stream. " +
+                            "Check your connection, then retry or choose a specific server.",
+                    ).also {
+                        // Keep the final provider error available for debugging without
+                        // showing a misleading last-server message to the viewer.
+                        if (lastError != null) it.initCause(lastError)
+                    }
                 } else {
                     nextSource to repository.extract(
                         mediaId = request.mediaId,
@@ -497,6 +537,9 @@ class PlayerViewModel(
                         server = server,
                         seasonNumber = request.seasonNumber,
                         episodeNumber = request.episodeNumber,
+                        title = request.title,
+                        year = request.releaseYear,
+                        timeoutMs = sourceTimeoutMs(nextSource),
                     )
                 }
 

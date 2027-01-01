@@ -1,5 +1,6 @@
 package com.watchall.mobile.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -145,15 +146,15 @@ fun SettingsScreen(viewModel: SettingsViewModel) {
                         enabled = !state.testing,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = WatchColors.Cyan,
-                            contentColor = WatchColors.Ink,
+                            containerColor = WatchColors.Accent,
+                            contentColor = Color.White,
                         ),
                     ) {
                         if (state.testing) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
-                                color = WatchColors.Ink,
+                                color = Color.White,
                             )
                             Spacer(Modifier.width(8.dp))
                         }
@@ -283,6 +284,7 @@ private fun SettingsCard(content: @Composable androidx.compose.foundation.layout
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
         color = WatchColors.Card,
+        border = BorderStroke(1.dp, WatchColors.Hairline),
     ) {
         Column(
             modifier = Modifier.padding(18.dp),

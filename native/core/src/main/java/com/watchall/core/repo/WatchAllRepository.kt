@@ -210,24 +210,22 @@ class WatchAllRepository(
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
         exclude: List<String> = emptyList(),
-    ): StreamResult {
-        val result = api.extract(
-            mediaId = mediaId,
-            mediaType = mediaType,
-            source = source,
-            language = language,
-            server = server,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-            exclude = exclude,
-        )
-        // Embed streams play in a WebView/iframe and must not be proxied.
-        // Direct CDN playback is preferred for everything else; the player
-        // retries through the signed backend URL automatically if the CDN
-        // rejects ExoPlayer's direct request.
-        if (result.type.equals("embed", ignoreCase = true)) return result
-        return result
-    }
+        title: String = "",
+        year: String = "",
+        timeoutMs: Long = 15_000L,
+    ): StreamResult = api.extract(
+        mediaId = mediaId,
+        mediaType = mediaType,
+        source = source,
+        language = language,
+        server = server,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        exclude = exclude,
+        title = title,
+        year = year,
+        timeoutMs = timeoutMs,
+    )
 
     fun resume(mediaKey: String): ResumeEntry? = preferences.resume(mediaKey)
 

@@ -1042,14 +1042,14 @@ app.get("/api/extract", async (req, res) => {
   }
 
   if (source === "vidly") {
-    const cacheKey = `vidly:${type}:${tmdb}:${season || ""}:${episode || ""}`;
+    const cacheKey = `vidly:${type}:${tmdb}:${season || ""}:${episode || ""}:${originalLang || "any"}`;
     const cached = getCachedExtract(cacheKey);
     if (cached) {
       console.log(`[vidly] Cache hit: ${cacheKey}`);
       return res.json(cached);
     }
     try {
-      const data = await resolveVidly({ tmdb, type, season, episode });
+      const data = await resolveVidly({ tmdb, type, season, episode, lang: originalLang });
       if (!data) {
         return res.status(404).json({
           error: "Vidly could not find a playable stream. Try another server list.",
@@ -1141,7 +1141,7 @@ app.get("/api/extract", async (req, res) => {
   }
 
   if (source === "auto") {
-    const cacheKey = `auto:${type}:${tmdb}:${season || ""}:${episode || ""}:${excludeSources.slice().sort().join(",")}`;
+    const cacheKey = `auto:${type}:${tmdb}:${season || ""}:${episode || ""}:${excludeSources.slice().sort().join(",")}:${originalLang || "any"}`;
     const cached = getCachedExtract(cacheKey);
     if (cached) {
       console.log(`[auto] Cache hit: ${cacheKey}`);
@@ -1151,7 +1151,7 @@ app.get("/api/extract", async (req, res) => {
       const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
       const { resolveChain } = require("./sources/chain.cjs");
       const { result, diagnostics, ms } = await resolveChain(
-        { tmdb, type, season, episode, title: meta?.title || "", year: meta?.year || "", exclude: excludeSources },
+        { tmdb, type, season, episode, title: meta?.title || "", year: meta?.year || "", exclude: excludeSources, lang: originalLang },
         {
           resolveNetnaija: resolveNetnaijaSource,
           resolveHdhub4uFn: resolveHdhub4u,

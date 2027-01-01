@@ -14,6 +14,7 @@ fun MediaSummary.toPlayerRequest(
     posterPath = posterPath,
     backdropPath = backdropPath,
     originalLanguage = originalLanguage,
+    releaseYear = year,
     initialSource = initialSource,
 )
 
@@ -29,6 +30,7 @@ fun MediaDetails.toPlayerRequest(
     posterPath = posterPath,
     backdropPath = backdropPath,
     originalLanguage = originalLanguage,
+    releaseYear = year,
     seasonNumber = seasonNumber,
     episodeNumber = episodeNumber,
     episodeTitle = episodeTitle,

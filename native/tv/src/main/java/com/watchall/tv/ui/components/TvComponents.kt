@@ -39,8 +39,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,7 +51,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,10 +67,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -98,6 +93,8 @@ import com.watchall.core.data.MediaSummary
 import com.watchall.core.data.MediaType
 import com.watchall.core.data.ResumeEntry
 import com.watchall.core.data.WatchedEntry
+import com.watchall.core.util.DeviceProfile
+import com.watchall.core.util.DeviceTier
 import com.watchall.tv.ui.theme.TvColors
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -145,7 +142,7 @@ private val TvRankScrim = Brush.verticalGradient(
     1f to Color.Black.copy(alpha = 0.88f),
 )
 private val TvFocusRing = Brush.linearGradient(
-    listOf(Color(0xFFD8C4FF), TvColors.Cyan, TvColors.Teal),
+    listOf(Color(0xFFE7E1FF), TvColors.AccentBright, TvColors.Teal),
 )
 
 /**
@@ -167,6 +164,12 @@ fun rememberRowReveal(
         {
             jobSlot[0]?.cancel()
             jobSlot[0] = scope.launch {
+                // Compose already requests bring-into-view for the focused
+                // child. Wait one frame so we never start a second scroll
+                // animation on top of that (the old behaviour was the main
+                // source of vertical shake on sticks) and only correct any
+                // remaining clipping of the row's caption.
+                withFrameNanos { }
                 val info = listState.layoutInfo
                 val item = info.visibleItemsInfo.firstOrNull { it.key == itemKey }
                     ?: return@launch
@@ -180,7 +183,7 @@ fun rememberRowReveal(
                 if (delta != 0) {
                     listState.animateScrollBy(
                         delta.toFloat(),
-                        tween(durationMillis = 170, easing = FastOutSlowInEasing),
+                        tween(durationMillis = 140, easing = FastOutSlowInEasing),
                     )
                 }
             }
@@ -247,54 +250,28 @@ fun TvFocusable(
     content: @Composable () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    var cardSize by remember { mutableStateOf(IntSize.Zero) }
     val interactionSource = remember { MutableInteractionSource() }
-    // The animation only touches graphicsLayer, so a focus move is a draw-time
-    // change: no recomposition per frame, which is what keeps D-pad travel on
-    // a 60 Hz TV panel from stuttering.
-    val scale by animateFloatAsState(
-        targetValue = if (focused) scaleOnFocus else 1f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
-        label = "tv-focus-scale",
-    )
-    val bringIntoView = remember { BringIntoViewRequester() }
-    val bringPaddingPx = with(LocalDensity.current) { bringIntoViewPadding.roundToPx() }
-
-    // Ask for a slightly larger rect than the card so the whole card (poster,
-    // title, meta line) lands inside the viewport with breathing room instead
-    // of being flushed against the bottom edge.
-    LaunchedEffect(focused) {
-        if (!focused || !bringIntoViewOnFocus) return@LaunchedEffect
-        withFrameNanos { }
-        val width = cardSize.width
-        val height = cardSize.height
-        val rect = if (bringPaddingPx > 0 && width > 0 && height > 0) {
-            Rect(
-                left = -bringPaddingPx.toFloat(),
-                top = -bringPaddingPx.toFloat(),
-                right = (width + bringPaddingPx).toFloat(),
-                bottom = (height + bringPaddingPx).toFloat(),
-            )
-        } else {
-            null
-        }
-        runCatching {
-            if (rect != null) {
-                bringIntoView.bringIntoView(rect)
-            } else {
-                bringIntoView.bringIntoView()
-            }
+    val context = LocalContext.current
+    val lowTier = remember(context) { DeviceProfile.tier(context) == DeviceTier.LOW }
+    // On low-end sticks creating a graphicsLayer and animating a scale on every
+    // focus move forces extra layer uploads each frame. Focus feedback is drawn
+    // with colour/border only there, while capable boxes keep the smooth scale.
+    // The old custom expanded-rect BringIntoViewRequester is gone too: Compose's
+    // built-in focus reveal is enough and two competing scroll requests made the
+    // whole screen shake. The extra parameters stay for caller compatibility.
+    val scale = focusScale(focused, scaleOnFocus, lowTier)
+    val scaleModifier = if (lowTier) {
+        Modifier
+    } else {
+        Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
         }
     }
 
     Box(
         modifier = modifier
-            .onSizeChanged { cardSize = it }
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .bringIntoViewRequester(bringIntoView)
+            .then(scaleModifier)
             .onFocusChanged {
                 if (focused != it.isFocused) {
                     focused = it.isFocused
@@ -354,6 +331,17 @@ fun TvFocusable(
     ) {
         content()
     }
+}
+
+@Composable
+private fun focusScale(focused: Boolean, target: Float, lowTier: Boolean): Float {
+    if (lowTier) return 1f
+    val scale by animateFloatAsState(
+        targetValue = if (focused) target else 1f,
+        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        label = "tv-focus-scale",
+    )
+    return scale
 }
 
 @Composable
@@ -420,9 +408,6 @@ fun TvPosterCard(
                         .matchParentSize()
                         .drawBehind { drawRect(TvPosterScrim) },
                 )
-                if (focused) {
-                    Box(Modifier.matchParentSize().background(TvPosterFocusSheen))
-                }
                 if (media.rating > 0) {
                     Row(
                         modifier = Modifier
@@ -474,9 +459,13 @@ fun TvPosterCard(
                     }
                 }
                 if (focused) {
+                    // One overlay draws both the sheen and the focus ring; the
+                    // previous two full-size composables doubled overdraw on
+                    // every focused card during fast horizontal scrolling.
                     Box(
                         Modifier
                             .matchParentSize()
+                            .drawBehind { drawRect(TvPosterFocusSheen) }
                             .border(2.dp, TvFocusRing, TvPosterShape),
                     )
                 }
@@ -549,16 +538,17 @@ fun TvContinueCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(36.dp)
+                        .size(42.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.52f)),
+                        .background(TvColors.Accent.copy(alpha = 0.94f))
+                        .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Filled.PlayArrow,
                         contentDescription = "Resume ${entry.title}",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(25.dp),
                     )
                 }
                 if (entry.progress > 0f) {
@@ -617,14 +607,14 @@ fun TvBrand() {
                 .size(30.dp)
                 .clip(RoundedCornerShape(9.dp))
                 .background(
-                    Brush.linearGradient(listOf(TvColors.Cyan, TvColors.Teal, TvColors.Violet)),
+                    Brush.linearGradient(listOf(TvColors.Accent, TvColors.AccentBright)),
                 ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Filled.PlayArrow,
                 contentDescription = null,
-                tint = TvColors.Ink,
+                tint = Color.White,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -801,15 +791,15 @@ fun TvActionButton(
 ) {
     var focused by remember { mutableStateOf(false) }
     val primaryBrush = Brush.linearGradient(
-        listOf(Color(0xFF7CEEFF), TvColors.Cyan, TvColors.Teal),
+        listOf(Color(0xFFFFFFFF), Color(0xFFECEEF8)),
     )
     val primaryFocusedBrush = Brush.linearGradient(
-        listOf(Color(0xFFD5FBFF), Color(0xFF8DF5FF), TvColors.Cyan),
+        listOf(Color(0xFFFFFFFF), Color(0xFFE2E0FF)),
     )
     val contentColor = when {
         !enabled -> TvColors.TextMuted.copy(alpha = 0.62f)
-        primary -> TvColors.Ink
-        focused -> TvColors.Cyan
+        primary -> Color(0xFF08090D)
+        focused -> TvColors.AccentBright
         else -> TvColors.Text
     }
 
@@ -835,10 +825,10 @@ fun TvActionButton(
         focusedContainerBrush = if (primary) primaryFocusedBrush else null,
         borderColor = when {
             !enabled -> Color.White.copy(alpha = 0.06f)
-            primary -> TvColors.Cyan.copy(alpha = 0.32f)
+            primary -> Color.White.copy(alpha = 0.22f)
             else -> Color.White.copy(alpha = 0.09f)
         },
-        focusBorderColor = if (primary) Color.White else TvColors.Cyan,
+        focusBorderColor = if (primary) TvColors.AccentBright else TvColors.AccentBright,
         onFocusChange = {
             focused = it
             onFocusChange?.invoke(it)
@@ -992,13 +982,13 @@ fun TvLoaderMark(modifier: Modifier = Modifier, size: Dp = 58.dp) {
                     scaleY = pulse
                 }
                 .clip(RoundedCornerShape(size * 0.17f))
-                .background(Brush.linearGradient(listOf(TvColors.Cyan, TvColors.Teal, TvColors.Violet))),
+                .background(Brush.linearGradient(listOf(TvColors.Accent, TvColors.AccentBright))),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Filled.PlayArrow,
                 contentDescription = null,
-                tint = TvColors.Ink,
+                tint = Color.White,
                 modifier = Modifier.size(size * 0.36f),
             )
         }
@@ -1512,7 +1502,6 @@ fun TvLandscapeCard(
     focusRequester: FocusRequester? = null,
     onFocusChange: ((Boolean) -> Unit)? = null,
 ) {
-    var focused by remember { mutableStateOf(false) }
     Column(modifier = modifier.width(width)) {
         TvFocusable(
             onClick = onClick,
@@ -1522,7 +1511,7 @@ fun TvLandscapeCard(
             shape = RoundedCornerShape(10.dp),
             focusRequester = focusRequester,
             scaleOnFocus = 1.045f,
-            onFocusChange = { focused = it; onFocusChange?.invoke(it) },
+            onFocusChange = { onFocusChange?.invoke(it) },
             bringIntoViewOnFocus = true,
             bringIntoViewPadding = 14.dp,
             containerColor = TvColors.Card,

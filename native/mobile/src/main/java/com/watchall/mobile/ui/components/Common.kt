@@ -8,7 +8,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -112,7 +114,7 @@ fun BrandLockup(compact: Boolean = false) {
             Icon(
                 imageVector = Icons.Filled.PlayArrow,
                 contentDescription = null,
-                tint = WatchColors.Ink,
+                tint = Color.White,
                 modifier = Modifier.size(if (compact) 20.dp else 24.dp),
             )
         }
@@ -159,22 +161,23 @@ fun SectionHeader(
             Surface(
                 onClick = onSeeAll,
                 shape = CircleShape,
-                color = Color.Transparent,
+                color = Color.White.copy(alpha = 0.055f),
+                border = BorderStroke(1.dp, WatchColors.Hairline),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = actionLabel,
                         style = MaterialTheme.typography.labelMedium,
-                        color = WatchColors.TextMuted,
+                        color = WatchColors.TextSecondary,
                     )
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         Icons.AutoMirrored.Filled.ArrowForward,
                         contentDescription = null,
-                        tint = WatchColors.TextMuted,
+                        tint = WatchColors.TextSecondary,
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -239,7 +242,8 @@ fun PosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(17.dp)),
+                .clip(RoundedCornerShape(18.dp))
+                .border(1.dp, WatchColors.Hairline, RoundedCornerShape(18.dp)),
         ) {
             RemoteImage(
                 path = media.posterPath,
@@ -361,9 +365,10 @@ fun ContinueWatchingCard(
 ) {
     Column(
         modifier = Modifier
-            .width(238.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .width(248.dp)
+            .clip(RoundedCornerShape(20.dp))
             .background(WatchColors.Card)
+            .border(1.dp, WatchColors.Hairline, RoundedCornerShape(20.dp))
             .clickable(onClick = onClick),
     ) {
         Box(
@@ -389,16 +394,17 @@ fun ContinueWatchingCard(
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size(42.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.46f)),
+                    .background(WatchColors.Accent.copy(alpha = 0.92f))
+                    .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     Icons.Filled.PlayArrow,
                     contentDescription = "Resume ${entry.title}",
                     tint = Color.White,
-                    modifier = Modifier.size(26.dp),
+                    modifier = Modifier.size(29.dp),
                 )
             }
             if (entry.progress > 0f) {
@@ -632,7 +638,7 @@ fun WatchLoaderMark(size: Dp = 54.dp) {
                 .clip(RoundedCornerShape(size * 0.18f))
                 .background(
                     Brush.linearGradient(
-                        listOf(WatchColors.Cyan, WatchColors.Teal, WatchColors.Violet),
+                        listOf(WatchColors.Accent, WatchColors.AccentBright),
                     ),
                 ),
             contentAlignment = Alignment.Center,
@@ -640,7 +646,7 @@ fun WatchLoaderMark(size: Dp = 54.dp) {
             Icon(
                 Icons.Filled.PlayArrow,
                 contentDescription = null,
-                tint = WatchColors.Ink,
+                tint = Color.White,
                 modifier = Modifier.size(size * 0.36f),
             )
         }
@@ -723,11 +729,11 @@ fun ErrorPanel(
         Button(
             onClick = onPrimary,
             colors = ButtonDefaults.buttonColors(
-                containerColor = WatchColors.Cyan,
-                contentColor = WatchColors.Ink,
+                containerColor = WatchColors.Accent,
+                contentColor = Color.White,
             ),
             shape = CircleShape,
-            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 13.dp),
+            contentPadding = PaddingValues(horizontal = 26.dp, vertical = 14.dp),
         ) {
             Text(primaryLabel, fontWeight = FontWeight.Bold)
         }
