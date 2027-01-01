@@ -3658,3 +3658,48 @@ Verified:
 - Local tests confirmed the normal Vidly API path still works.
 - A missing title returns 404 cleanly, and the old diagnostic route now returns
   404.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Server selection (web, Android/TV and backend)
+
+Issue/Feature:
+Old numeric server codes such as ?source=6 and old provider aliases made server
+selection confusing. For example, the old code 6 was still mapped to Server 8
+(KHDHub), while Server 6 is actually Vidly, and the backend did not recognize
+several generic serverN aliases, so ?source=server6 silently fell through to
+Server 1.
+
+What was changed and how it works now:
+- Server selection now accepts only the canonical server ids
+  (auto, viduki, vidnest, netnaija, movy, vidrock, vidly, netmirror, khdhub,
+  vixsrc, hdhub4u, vaplayer) and the generic public aliases server1...server11.
+- All legacy numeric codes (0-11) and old aliases (4khdhub, fastest, vidsrc,
+  consumet, flixhq, serverlist1...3) were removed from the web lookup, the
+  Android/TV source parser and label helper, and the backend extraction route.
+- Unknown or legacy source values now consistently fall back to Auto on every
+  platform instead of mapping to a random server.
+- The backend has a small shared server registry so every serverN alias maps
+  to the same server as the web and native apps. In particular server6 now
+  reaches Vidly and server10 reaches HDHub4u.
+- The API documentation now includes the exact public server mapping table.
+
+Files affected:
+src/Components/Player/playerUtils.js
+src/Pages/VideoPlayer.jsx (comment only)
+server/sources/registry.cjs (new)
+server/index.js
+server/README.md
+native/core/src/main/java/com/watchall/core/data/Models.kt
+native/core/src/main/java/com/watchall/core/util/UiText.kt
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- A web mapping check passed for Auto, all 11 canonical ids, all server1...server11
+  aliases, old numeric codes 0-11, old provider aliases and unknown values.
+  Valid aliases resolved to the correct Server 1...Server 11 labels; legacy and
+  unknown values resolved to Auto.
+- A backend registry check produced the same mapping for all 11 servers and
+  rejected every legacy numeric code and old alias.
+- node --check passed for server/index.js and server/sources/registry.cjs.
+- The web production build passed, and Android core Kotlin compiled successfully
+  with Gradle.
