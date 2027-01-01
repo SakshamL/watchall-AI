@@ -117,8 +117,14 @@ function normalizeCaptions(rawSubs) {
     .filter(Boolean);
 }
 
-async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
-  if (!/^\d{1,10}$/.test(String(tmdb || ""))) return null;
+async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, diagnostics = []) {
+  const note = (step, detail = {}) => {
+    if (Array.isArray(diagnostics)) diagnostics.push({ step, ...detail });
+  };
+  if (!/^\d{1,10}$/.test(String(tmdb || ""))) {
+    note("input", { ok: false });
+    return null;
+  }
   const isTv = type === "tv";
   const seasonNumber = Number(season) || 1;
   const episodeNumber = Number(episode) || 1;
@@ -140,6 +146,10 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     }
   );
   const src = String((embedResponse.data && embedResponse.data.src) || "").trim();
+  note("gate", {
+    status: embedResponse.status,
+    ok: /^https?:\/\//i.test(src),
+  });
   if (embedResponse.status !== 200 || !/^https?:\/\//i.test(src)) return null;
 
   // 2. Player page -> CONFIG (render-time single-use apiToken + stream API).
@@ -151,8 +161,14 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     },
     timeout: TIMEOUT_MS,
   });
+  const config = parseConfig(pageResponse.body || "");
+  note("page", {
+    status: pageResponse.status,
+    length: String(pageResponse.body || "").length,
+    config: !!config,
+    token: !!(config && config.apiToken),
+  });
   if (pageResponse.status !== 200 || !pageResponse.body) return null;
-  const config = parseConfig(pageResponse.body);
   if (!config || !config.apiToken) return null;
 
   const playerOrigin = new URL(src).origin;
@@ -180,9 +196,15 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     timeout: TIMEOUT_MS,
   });
   const metaData = metaResponse.data && metaResponse.data.data;
-  if (metaResponse.status !== 200 || !metaData) return null;
-  const rawPoolHost = String(metaData.stream_urls_api_host || "").trim();
+  const rawPoolHost = String((metaData && metaData.stream_urls_api_host) || "").trim();
   const poolHost = /^[a-z0-9.-]+$/i.test(rawPoolHost) ? rawPoolHost : "";
+  note("meta", {
+    status: metaResponse.status,
+    data: !!metaData,
+    pool: !!poolHost,
+    code: String((metaResponse.data && metaResponse.data.status_code) || ""),
+  });
+  if (metaResponse.status !== 200 || !metaData) return null;
 
   // 4. Single-use apiToken request for the encrypted stream URLs.
   const directUrl = `${apiBase}&stream_urls&api_token=${encodeURIComponent(config.apiToken)}`;
@@ -198,21 +220,36 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     timeout: TIMEOUT_MS,
   });
   const payload = streamsResponse.data;
+  note("streams", {
+    status: streamsResponse.status,
+    code: String((payload && payload.status_code) || ""),
+    data: !!(payload && payload.data),
+    encrypted: !!(payload && payload.data && payload.data.stream_urls),
+    rateLimited: !!(payload && payload.rateLimited),
+  });
   if (!payload || String(payload.status_code) !== "200" || !payload.data) return null;
   if (!payload.data.stream_urls) return null;
   if (payload.rateLimited) return null;
 
   // 5. Decrypt the WASM-wrapped stream_urls list.
-  const streamUrls = await decryptStreamUrls(
-    payload.data.stream_urls,
-    payload.va || payload.vp || payload.data.va || payload.data.vp
-  );
+  let streamUrls;
+  try {
+    streamUrls = await decryptStreamUrls(
+      payload.data.stream_urls,
+      payload.va || payload.vp || payload.data.va || payload.data.vp
+    );
+  } catch (error) {
+    note("decrypt", { ok: false, error: error.code || "error" });
+    throw error;
+  }
+  note("decrypt", { ok: true, count: streamUrls.length });
   if (!streamUrls.length) return null;
 
   // 6. Trade gen_token for one IP-bound host token per stream origin.
   const genToken = String(payload.gen_token || config.apiToken || "");
   const tokensByOrigin = new Map();
   const playable = [];
+  let originIndex = 0;
   for (const rawStream of streamUrls) {
     let parsed;
     try {
@@ -225,6 +262,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     let hostToken = tokensByOrigin.get(origin);
     if (hostToken === undefined) {
       hostToken = "";
+      const tokenIndex = originIndex++;
       try {
         const tokenResponse = await getText(
           `${origin}/generate.php?api_token=${encodeURIComponent(genToken)}`,
@@ -239,7 +277,18 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
           }
         );
         if (tokenResponse.status === 200) hostToken = parseToken(tokenResponse.body);
-      } catch {
+        note("token", {
+          origin: tokenIndex,
+          status: tokenResponse.status,
+          token: !!hostToken,
+        });
+      } catch (error) {
+        note("token", {
+          origin: tokenIndex,
+          status: 0,
+          token: false,
+          error: error.code || "error",
+        });
         hostToken = "";
       }
       tokensByOrigin.set(origin, hostToken);
@@ -251,6 +300,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}) {
     const url = stamped.toString();
     if (!playable.includes(url)) playable.push(url);
   }
+  note("playable", { count: playable.length });
   if (!playable.length) return null;
 
   const rawSubs = Array.isArray(payload.default_subs)

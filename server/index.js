@@ -1133,11 +1133,19 @@ app.get("/api/extract", async (req, res) => {
       console.log(`[vaplayer] Cache hit: ${cacheKey}`);
       return res.json(cached);
     }
+    const vaplayerDiagnostics = [];
     try {
-      const data = await resolveVaPlayer({ tmdb, type, season, episode });
+      const data = await resolveVaPlayer(
+        { tmdb, type, season, episode },
+        vaplayerDiagnostics
+      );
       if (!data) {
+        console.error(
+          `[vaplayer] No stream: ${JSON.stringify(vaplayerDiagnostics)}`
+        );
         return res.status(404).json({
           error: "Server 11 could not find a playable stream. Try another server list.",
+          diagnostics: vaplayerDiagnostics,
         });
       }
       await applyCorsDecision(data, { label: "vaplayer" });
@@ -1147,9 +1155,12 @@ app.get("/api/extract", async (req, res) => {
       );
       return res.json(data);
     } catch (error) {
-      console.error(`[vaplayer] Error: ${error.message}`);
+      console.error(
+        `[vaplayer] Error: ${error.message} diagnostics=${JSON.stringify(vaplayerDiagnostics)}`
+      );
       return res.status(502).json({
         error: "Server 11 could not find a playable stream. Try another server list.",
+        diagnostics: vaplayerDiagnostics,
       });
     }
   }
