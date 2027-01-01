@@ -3616,3 +3616,45 @@ Verified:
   correct player referer.
 - Auto mode with the first source excluded returned Server 11 and its signed
   manifest loaded successfully.
+================================================================================
+Date: Fri Jan 01 2027
+Area: Server 6 (Vidly) playback on Vercel
+
+Issue/Feature:
+Server 6 (Vidly) worked on a home internet connection but failed on Vercel.
+Vidly's page loaded from Cloudflare's cache, but its source API rejected
+requests from Vercel's server IP addresses with a Cloudflare 403 block page,
+so WatchAll had no stream list to play.
+
+What was changed and how it works now:
+- Added a fallback in the Vidly adapter that talks directly to Vidly's own
+  default Edge video CDN when the source API is blocked. No other API host or
+  relay is used.
+- The CDN address is built from the TMDB id, season and episode, except for a
+  small two-digit shard number that Vidly normally returns in its API response.
+  The adapter finds that shard by checking the small shard range directly on the
+  CDN, caches it for a few hours, and verifies the playlist exists. It also
+  picks up the CDN's 4K playlist when available and reads the real resolution
+  from the HLS playlist.
+- The normal Vidly path still runs first, so local/home connections keep the
+  full provider list. The Edge fallback only starts when the normal path gets
+  blocked or returns nothing.
+- Removed the temporary diagnostic API route, Edge test function and rewrites
+  used during the investigation.
+
+Files affected:
+server/sources/vidly.cjs
+server/index.js
+vercel.json
+api/edge/vidly.js (removed)
+api/edge/package.json (removed)
+docs/IMPLEMENTATION_LOG.txt
+
+Verified:
+- Deployed extraction for movies and TV episodes returned Edge HLS streams
+  through the fallback, including 1080p, 4K, 720p and multi-episode checks.
+- Deployed signed playback returned 200 for the master playlist and variant
+  playlist, and 206 video/mp2t bytes for a video segment.
+- Local tests confirmed the normal Vidly API path still works.
+- A missing title returns 404 cleanly, and the old diagnostic route now returns
+  404.
