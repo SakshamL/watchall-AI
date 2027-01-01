@@ -195,7 +195,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     scripts: (pageBody.match(/<script/gi) || []).length,
     contentType: String(pageResponse.headers["content-type"] || ""),
     server: String(pageResponse.headers["server"] || ""),
-    ...(config ? {} : { preview: pageBody.slice(0, 5000) }),
+    ...(config ? {} : { preview: pageBody.slice(0, 12000) }),
   });
   if (pageResponse.status !== 200 || !pageResponse.body) return null;
   if (!config || !config.apiToken) return null;
