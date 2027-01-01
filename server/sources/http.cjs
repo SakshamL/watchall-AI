@@ -35,11 +35,13 @@ function request(url, options = {}) {
     maxRedirects = 5,
     validateStatus = () => true,
     decompress = true,
+    data,
   } = options;
 
   return axios({
     method,
     url,
+    data,
     timeout,
     responseType,
     maxRedirects,

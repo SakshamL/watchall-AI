@@ -18,6 +18,7 @@
  */
 
 const { getJson, getText, request, UA } = require("./http.cjs");
+const { solveVaPlayerGate } = require("./vaplayer-captcha.cjs");
 
 const BASE = (process.env.VAPLAYER_BASE || "https://vaplayer.ru").replace(/\/$/, "");
 const TIMEOUT_MS = Number(process.env.VAPLAYER_TIMEOUT_MS) || 12000;
@@ -28,6 +29,16 @@ const wasmModuleCache = new Map();
 
 function parseConfig(html) {
   const match = String(html || "").match(/const\s+CONFIG\s*=\s*(\{[\s\S]*?\});/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+function parseGateConfig(html) {
+  const match = String(html || "").match(/window\.VA_CST\s*=\s*(\{[\s\S]*?\});/);
   if (!match) return null;
   try {
     return JSON.parse(match[1]);
@@ -164,117 +175,38 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
   let pageBody = String(pageResponse.body || "");
   let pageStatus = pageResponse.status;
   let config = parseConfig(pageBody);
-  const titleMatch = pageBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const pageTitle = titleMatch
-    ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 120)
-    : "";
-  const markerWords = [
-    "captcha",
-    "challenge",
-    "cloudflare",
-    "just a moment",
-    "attention required",
-    "verify",
-    "javascript",
-    "cookie",
-    "vpn",
-    "region",
-    "blocked",
-    "unavailable",
-    "not found",
-    "maintenance",
-    "forbidden",
-  ];
-  const lowerPage = pageBody.toLowerCase();
   note("page", {
     status: pageStatus,
     length: pageBody.length,
     config: !!config,
     token: !!(config && config.apiToken),
-    title: pageTitle,
-    markers: markerWords.filter((word) => lowerPage.includes(word)),
-    scripts: (pageBody.match(/<script/gi) || []).length,
-    contentType: String(pageResponse.headers["content-type"] || ""),
-    server: String(pageResponse.headers["server"] || ""),
   });
 
-  // Some datacenter networks are served an anti-bot page instead of the real
-  // player. Try browser-like navigation requests before giving up.
+  // Some datacenter networks receive the provider's custom puzzle captcha
+  // instead of the player HTML. Solve it server-side and reload with the pass.
   if (pageStatus === 200 && (!config || !config.apiToken)) {
-    const setCookies = pageResponse.headers && pageResponse.headers["set-cookie"];
-    const cookie = (Array.isArray(setCookies) ? setCookies : setCookies ? [setCookies] : [])
-      .map((item) => String(item).split(";")[0])
-      .filter(Boolean)
-      .join("; ");
-    const navigationHeaders = {
-      "User-Agent": UA,
-      Referer: `${BASE}/`,
-      Accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-      "Sec-Fetch-Dest": "document",
-      "Sec-Fetch-Mode": "navigate",
-      "Sec-Fetch-Site": "cross-site",
-      "Sec-Fetch-User": "?1",
-      "Upgrade-Insecure-Requests": "1",
-      "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
-      "sec-ch-ua-mobile": "?0",
-      "sec-ch-ua-platform": '"Windows"',
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
-    };
-    const tryVariant = async (name, headers, useFetch) => {
-      try {
-        let status;
-        let body;
-        if (useFetch) {
-          if (typeof fetch !== "function") return false;
-          const response = await fetch(src, { headers, redirect: "follow" });
-          status = response.status;
-          body = await response.text();
-        } else {
-          const response = await request(src, {
-            headers,
-            timeout: TIMEOUT_MS,
-          });
-          status = response.status;
-          body = String(response.data || "");
-        }
-        const found = parseConfig(body);
-        note("pageVariant", {
-          name,
-          status,
-          length: body.length,
-          config: !!found,
-          token: !!(found && found.apiToken),
+    const gateConfig = parseGateConfig(pageBody);
+    if (gateConfig) {
+      note("gatePage", { type: String(gateConfig.type || "") });
+      const solvedPage = await solveVaPlayerGate({
+        src,
+        gateConfig,
+        htmlHeaders: pageResponse.headers,
+        referer: `${BASE}/`,
+        timeoutMs: TIMEOUT_MS,
+        note,
+      });
+      if (solvedPage && solvedPage.body) {
+        pageBody = solvedPage.body;
+        pageStatus = solvedPage.status;
+        config = parseConfig(pageBody);
+        note("pageSolved", {
+          status: pageStatus,
+          length: pageBody.length,
+          config: !!config,
+          token: !!(config && config.apiToken),
         });
-        if (found && found.apiToken) {
-          config = found;
-          pageBody = body;
-          pageStatus = status;
-          return true;
-        }
-      } catch (error) {
-        note("pageVariant", { name, error: error.code || "error" });
       }
-      return false;
-    };
-    const variants = [
-      ["axios_nav", navigationHeaders, false],
-      [
-        "axios_nav_cookie",
-        cookie ? { ...navigationHeaders, Cookie: cookie } : navigationHeaders,
-        false,
-      ],
-      ["fetch_nav", navigationHeaders, true],
-      [
-        "fetch_nav_cookie",
-        cookie ? { ...navigationHeaders, Cookie: cookie } : navigationHeaders,
-        true,
-      ],
-    ];
-    for (const [name, headers, useFetch] of variants) {
-      if (await tryVariant(name, headers, useFetch)) break;
     }
   }
 
