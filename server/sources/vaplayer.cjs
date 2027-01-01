@@ -161,8 +161,9 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     },
     timeout: TIMEOUT_MS,
   });
-  const pageBody = String(pageResponse.body || "");
-  const config = parseConfig(pageBody);
+  let pageBody = String(pageResponse.body || "");
+  let pageStatus = pageResponse.status;
+  let config = parseConfig(pageBody);
   const titleMatch = pageBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const pageTitle = titleMatch
     ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 120)
@@ -186,7 +187,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
   ];
   const lowerPage = pageBody.toLowerCase();
   note("page", {
-    status: pageResponse.status,
+    status: pageStatus,
     length: pageBody.length,
     config: !!config,
     token: !!(config && config.apiToken),
@@ -195,9 +196,89 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     scripts: (pageBody.match(/<script/gi) || []).length,
     contentType: String(pageResponse.headers["content-type"] || ""),
     server: String(pageResponse.headers["server"] || ""),
-    ...(config ? {} : { preview: pageBody.slice(0, 12000) }),
   });
-  if (pageResponse.status !== 200 || !pageResponse.body) return null;
+
+  // Some datacenter networks are served an anti-bot page instead of the real
+  // player. Try browser-like navigation requests before giving up.
+  if (pageStatus === 200 && (!config || !config.apiToken)) {
+    const setCookies = pageResponse.headers && pageResponse.headers["set-cookie"];
+    const cookie = (Array.isArray(setCookies) ? setCookies : setCookies ? [setCookies] : [])
+      .map((item) => String(item).split(";")[0])
+      .filter(Boolean)
+      .join("; ");
+    const navigationHeaders = {
+      "User-Agent": UA,
+      Referer: `${BASE}/`,
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "cross-site",
+      "Sec-Fetch-User": "?1",
+      "Upgrade-Insecure-Requests": "1",
+      "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": '"Windows"',
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
+    };
+    const tryVariant = async (name, headers, useFetch) => {
+      try {
+        let status;
+        let body;
+        if (useFetch) {
+          if (typeof fetch !== "function") return false;
+          const response = await fetch(src, { headers, redirect: "follow" });
+          status = response.status;
+          body = await response.text();
+        } else {
+          const response = await request(src, {
+            headers,
+            timeout: TIMEOUT_MS,
+          });
+          status = response.status;
+          body = String(response.data || "");
+        }
+        const found = parseConfig(body);
+        note("pageVariant", {
+          name,
+          status,
+          length: body.length,
+          config: !!found,
+          token: !!(found && found.apiToken),
+        });
+        if (found && found.apiToken) {
+          config = found;
+          pageBody = body;
+          pageStatus = status;
+          return true;
+        }
+      } catch (error) {
+        note("pageVariant", { name, error: error.code || "error" });
+      }
+      return false;
+    };
+    const variants = [
+      ["axios_nav", navigationHeaders, false],
+      [
+        "axios_nav_cookie",
+        cookie ? { ...navigationHeaders, Cookie: cookie } : navigationHeaders,
+        false,
+      ],
+      ["fetch_nav", navigationHeaders, true],
+      [
+        "fetch_nav_cookie",
+        cookie ? { ...navigationHeaders, Cookie: cookie } : navigationHeaders,
+        true,
+      ],
+    ];
+    for (const [name, headers, useFetch] of variants) {
+      if (await tryVariant(name, headers, useFetch)) break;
+    }
+  }
+
+  if (pageStatus !== 200 || !pageBody) return null;
   if (!config || !config.apiToken) return null;
 
   const playerOrigin = new URL(src).origin;
