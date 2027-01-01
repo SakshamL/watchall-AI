@@ -27,13 +27,23 @@
  */
 
 const { getText, request, UA } = require("./http.cjs");
+const { resolveHdhub4u } = require("./hdhub4u.cjs");
+const { resolveVidRock } = require("./vidrock.cjs");
+const { resolveMovy } = require("./movy.cjs");
 
 const BASE = (process.env.VIDLY_BASE || "https://vidly.pro").replace(/\/$/, "");
 const TIMEOUT_MS = Number(process.env.VIDLY_TIMEOUT_MS) || 9000;
 const FALLBACK_MS = Number(process.env.VIDLY_FALLBACK_MS) || 5500;
 const MANIFEST_MS = Number(process.env.VIDLY_MANIFEST_MS) || 2500;
+const PROVIDER_FALLBACK_MS =
+  Number(process.env.VIDLY_PROVIDER_FALLBACK_MS) || 10000;
+const EDGE_FALLBACK_WAIT_MS =
+  Number(process.env.VIDLY_EDGE_WAIT_MS) || 9000;
 const FALLBACKS_ENABLED = !/^(0|false|off|no)$/i.test(
   String(process.env.VIDLY_FALLBACKS || "1").trim()
+);
+const PROVIDER_FALLBACKS_ENABLED = !/^(0|false|off|no)$/i.test(
+  String(process.env.VIDLY_PROVIDER_FALLBACKS || "1").trim()
 );
 const TOKEN_PATTERN = /\\"token\\":\\"([^\\"]+)\\"/;
 const KEYSTREAM = "vY7#qL2!mZ9@wK4$";
@@ -457,6 +467,256 @@ function languageRank(languages, requested = "") {
   return 0;
 }
 
+function withTimeout(promise, ms) {
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+// Release names from HDHub4u carry explicit audio tags such as
+// "[Hindi DD5.1]" or "[Hindi + English]". Only read bracketed tags and the
+// release metadata after the "(YYYY)" marker so titles like "English Vinglish"
+// are not mistaken for an English audio tag.
+function releaseLanguages(value) {
+  const text = String(value || "");
+  const languages = new Set();
+  if (!text) return languages;
+  const brackets = text.match(/\[[^\]]*\]|\([^)]*\)/g) || [];
+  for (const part of brackets) detectLanguages(part, languages);
+  const yearMatch = text.match(/\(\s*(?:19|20)\d{2}\s*\)/);
+  if (yearMatch) {
+    const rest = text.slice(yearMatch.index + yearMatch[0].length);
+    detectLanguages(rest, languages);
+  }
+  return languages;
+}
+
+function buildHdhub4uGroup(data) {
+  if (!data || !data.streamUrl) return null;
+  const languages = releaseLanguages(data.title);
+  const entries = [];
+  const seen = new Set();
+  const rawCandidates = [
+    { url: data.streamUrl, type: data.type, quality: 0, verified: true },
+    ...(Array.isArray(data.candidates) ? data.candidates : []),
+  ];
+  for (const candidate of rawCandidates) {
+    const url = String((candidate && candidate.url) || "").trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const kind = sourceType(candidate.type, url);
+    if (!kind) continue;
+    seen.add(url);
+    entries.push({
+      url,
+      type: kind,
+      quality: normalizeQuality("", url) || Number(candidate.quality) || 0,
+      verified: candidate.verified !== false,
+      name: "HDHub4u",
+      language: [...languages].join(", "),
+      noReferer: false,
+      languages,
+    });
+  }
+  if (!entries.length) return null;
+  return {
+    label: "HDHub4u",
+    providerId: "hdhub4u",
+    fallback: true,
+    entries,
+    rawStreams: [],
+    referer: data.referer || "",
+    requireReferer: !!data.requireReferer,
+    primaryNoReferer: false,
+    captions: Array.isArray(data.captions) ? data.captions : [],
+  };
+}
+
+function buildVidRockGroup(data) {
+  if (!data) return null;
+  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+  const sourceInfo = Array.isArray(data.sourceInfo) ? data.sourceInfo : [];
+  const entries = [];
+  const seen = new Set();
+  candidates.forEach((candidate, index) => {
+    const url = String((candidate && candidate.url) || "").trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+    const kind = sourceType(candidate.type, url);
+    if (!kind) return;
+    const info = sourceInfo[index] || {};
+    const language = String(info.language || "").trim();
+    const languages = new Set();
+    detectLanguages(language, languages);
+    seen.add(url);
+    entries.push({
+      url,
+      type: kind,
+      quality: normalizeQuality("", url) || Number(candidate.quality) || 0,
+      verified: candidate.verified !== false,
+      name: String(info.name || "VidRock").trim(),
+      language,
+      noReferer: false,
+      languages,
+    });
+  });
+  if (!entries.length) return null;
+  return {
+    label: "VidRock",
+    providerId: "vidrock",
+    fallback: true,
+    entries,
+    rawStreams: [],
+    referer: data.referer || `${BASE}/`,
+    requireReferer: false,
+    primaryNoReferer: false,
+    captions: Array.isArray(data.captions) ? data.captions : [],
+  };
+}
+
+function buildMovyGroup(data) {
+  if (!data) return null;
+  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+  const entries = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const url = String((candidate && candidate.url) || "").trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const kind = sourceType(candidate.type, url);
+    if (!kind) continue;
+    seen.add(url);
+    entries.push({
+      url,
+      type: kind,
+      quality: normalizeQuality("", url) || Number(candidate.quality) || 0,
+      verified: candidate.verified !== false,
+      name: "Movy",
+      language: "",
+      noReferer: false,
+      // Movy's raw API has no language field, so its streams stay at the
+      // unknown-language rank and act as a last-resort provider below streams
+      // whose audio language is known.
+      languages: new Set(),
+    });
+  }
+  if (!entries.length) return null;
+  return {
+    label: "Movy",
+    providerId: "movy",
+    fallback: true,
+    entries,
+    rawStreams: [],
+    referer: data.referer || "https://movy.sx/",
+    // Movy's manifest returns 403 without its Referer.
+    requireReferer: true,
+    primaryNoReferer: false,
+    captions: Array.isArray(data.captions) ? data.captions : [],
+  };
+}
+
+async function resolveHdhub4uWithRetry(params, diag) {
+  try {
+    return await resolveHdhub4u(params);
+  } catch (error) {
+    if (diag) {
+      diag.push({
+        step: "providerRetry",
+        provider: "hdhub4u",
+        error: String(error?.message || error).slice(0, 120),
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return resolveHdhub4u(params);
+  }
+}
+
+async function runProviderFallback(name, task, buildGroup, diag) {
+  const started = Date.now();
+  try {
+    const data = await withTimeout(task(), PROVIDER_FALLBACK_MS);
+    const group = data ? buildGroup(data) : null;
+    if (diag) {
+      diag.push({
+        step: "providerFallback",
+        provider: name,
+        ok: !!group,
+        ms: Date.now() - started,
+        entries: group?.entries?.length || 0,
+        languages: group
+          ? [...new Set(group.entries.flatMap((entry) => [...entry.languages]))]
+          : [],
+      });
+    }
+    return group;
+  } catch (error) {
+    if (diag) {
+      diag.push({
+        step: "providerFallback",
+        provider: name,
+        ok: false,
+        ms: Date.now() - started,
+        error: String(error?.message || error).slice(0, 160),
+      });
+    }
+    return null;
+  }
+}
+
+async function resolveProviderFallbacks({
+  tmdb,
+  type = "movie",
+  season,
+  episode,
+  title = "",
+  year = "",
+  diag = null,
+}) {
+  if (!PROVIDER_FALLBACKS_ENABLED) return [];
+  const tasks = [];
+  if (title) {
+    tasks.push(
+      runProviderFallback(
+        "hdhub4u",
+        () =>
+          resolveHdhub4uWithRetry(
+            { tmdb, type, season, episode, title, year },
+            diag
+          ),
+        buildHdhub4uGroup,
+        diag
+      )
+    );
+  }
+  tasks.push(
+    runProviderFallback(
+      "vidrock",
+      () => resolveVidRock({ tmdb, type, season, episode }),
+      buildVidRockGroup,
+      diag
+    )
+  );
+  tasks.push(
+    runProviderFallback(
+      "movy",
+      () =>
+        resolveMovy({
+          tmdb,
+          type,
+          season,
+          episode,
+          title: title || "",
+          year: year || "",
+          imdbId: "",
+        }),
+      buildMovyGroup,
+      diag
+    )
+  );
+  const results = await Promise.allSettled(tasks);
+  return results
+    .map((item) => (item.status === "fulfilled" ? item.value : null))
+    .filter(Boolean);
+}
+
 function playlistAudioLanguages(body) {
   const languages = new Set();
   if (!body) return languages;
@@ -597,6 +857,8 @@ async function resolveVidly({
   type = "movie",
   season,
   episode,
+  title = "",
+  year = "",
   lang = "",
   originalLang = "",
   diag = null,
@@ -689,37 +951,82 @@ async function resolveVidly({
   const backupGroups = backupSlots.map((slot) => slot.group);
   groups.push(...backupGroups);
 
-  // When Vidly's source API rejects the request (it blocks datacenter IPs at
-  // Cloudflare), fall back to Vidly's own Edge CDN. The CDN is reachable and
-  // only needs the per-title shard that discoverEdgeShard probes above.
-  if (!groups.length) {
-    const edgeGroup = await resolveEdgeFallback({
-      tmdb,
-      type: kind,
-      season: query.season,
-      episode: query.episode,
-    }).catch(() => null);
-    if (diag) {
-      diag.push({
-        step: "edgeFallback",
-        found: !!edgeGroup,
-        entries: edgeGroup?.entries?.length || 0,
-      });
+  const fallbackGroups = [];
+  let providerFallbackPromise = null;
+  const startProviderFallback = () => {
+    if (!PROVIDER_FALLBACKS_ENABLED) return Promise.resolve([]);
+    if (!providerFallbackPromise) {
+      providerFallbackPromise = resolveProviderFallbacks({
+        tmdb,
+        type: kind,
+        season: query.season,
+        episode: query.episode,
+        title: String(title || "").trim(),
+        year: String(year || "").trim(),
+        diag,
+      }).catch(() => []);
     }
-    if (edgeGroup) {
-      groups.push(edgeGroup);
+    return providerFallbackPromise;
+  };
+
+  // When Vidly's source API rejects the request (it blocks datacenter IPs at
+  // Cloudflare), fall back to Vidly's own Edge CDN and to the working
+  // language-aware providers at the same time so the fastest correct audio
+  // wins. Edge needs the per-title shard that discoverEdgeShard probes above.
+  if (!groups.length) {
+    const providerPromise = startProviderFallback();
+    const edgePromise = (async () => {
+      const edgeGroup = await resolveEdgeFallback({
+        tmdb,
+        type: kind,
+        season: query.season,
+        episode: query.episode,
+      }).catch(() => null);
+      if (diag) {
+        diag.push({
+          step: "edgeFallback",
+          found: !!edgeGroup,
+          entries: edgeGroup?.entries?.length || 0,
+        });
+      }
+      if (!edgeGroup) return null;
       await Promise.all(
-        edgeGroup.entries.map((entry) => probeStreamLanguages(entry, requestedLanguage))
+        edgeGroup.entries.map((entry) =>
+          probeStreamLanguages(entry, requestedLanguage)
+        )
       );
+      return edgeGroup;
+    })();
+    const [edgeGroup, providerGroups] = await Promise.all([
+      withTimeout(edgePromise, EDGE_FALLBACK_WAIT_MS),
+      providerPromise,
+    ]);
+    if (edgeGroup) groups.push(edgeGroup);
+    if (Array.isArray(providerGroups)) fallbackGroups.push(...providerGroups);
+  } else if (requestedLanguage) {
+    // Vidly may answer but only with a language we do not want (for example
+    // English-only or an unrelated regional track). Ask the fallback providers
+    // whether a stream in the requested language exists.
+    const bestRank = groups.reduce(
+      (best, group) => Math.max(best, rankGroup(group, requestedLanguage)),
+      0
+    );
+    if (bestRank < 4) {
+      const providerGroups = await startProviderFallback();
+      if (Array.isArray(providerGroups)) fallbackGroups.push(...providerGroups);
     }
   }
-  if (!groups.length) return null;
+
+  const allGroups = [...groups, ...fallbackGroups];
+  if (!allGroups.length) return null;
   if (diag) {
     diag.push({
       step: "groups",
       requestedLanguage,
-      groups: groups.map((group) => ({
+      groups: allGroups.map((group) => ({
         label: group.label,
+        provider: group.providerId || "vidly",
+        fallback: !!group.fallback,
         entries: group.entries.map((entry) => ({
           name: entry.name,
           type: entry.type,
@@ -733,12 +1040,13 @@ async function resolveVidly({
   // Never silently serve an unrelated language when the requested original
   // audio (and English) is not offered by any candidate we found. This is what
   // kept some Hindi titles on Vidly playing a Gujarati auto-selected track.
+  let usableGroups = allGroups;
   if (requestedLanguage) {
     const knownLanguages = new Set();
     let hasKnownLanguages = false;
-    for (const group of groups) {
+    for (const group of allGroups) {
       for (const entry of group.entries) {
-        if (!entry.languages.size) continue;
+        if (!entry.languages || !entry.languages.size) continue;
         hasKnownLanguages = true;
         for (const code of entry.languages) knownLanguages.add(code);
       }
@@ -746,13 +1054,25 @@ async function resolveVidly({
     const hasUsableLanguage =
       knownLanguages.has(requestedLanguage) || knownLanguages.has("en");
     if (hasKnownLanguages && !hasUsableLanguage) return null;
+    // Drop providers that only advertise a known unwanted language (e.g. a
+    // Gujarati-only Edge track when Hindi was requested) while keeping
+    // providers whose language metadata is still unknown.
+    usableGroups = allGroups.filter((group) => {
+      const union = new Set();
+      for (const entry of group.entries) {
+        for (const code of entry.languages || []) union.add(code);
+      }
+      if (!union.size) return true;
+      return union.has(requestedLanguage) || union.has("en");
+    });
+    if (!usableGroups.length) return null;
   }
 
   // Rank servers (providers) by their combined audio languages: requested
   // original language first, then Hindi+English > Hindi only > English only >
   // neither. Equal ranks keep the site's original server order, so the default
   // provider still wins whenever it meets the best available criteria.
-  const orderedGroups = groups
+  const orderedGroups = usableGroups
     .map((group, index) => ({
       group,
       index,
@@ -763,9 +1083,8 @@ async function resolveVidly({
 
   // Within a provider, prefer the stream that carries the requested language
   // (relevant for providers that expose one file per language, like Prism).
-  const candidates = [];
-  for (const group of orderedGroups) {
-    const orderedEntries = group.entries
+  const orderEntries = (group) =>
+    group.entries
       .map((entry, index) => ({
         entry,
         index,
@@ -773,7 +1092,20 @@ async function resolveVidly({
       }))
       .sort((a, b) => b.rank - a.rank || a.index - b.index)
       .map((item) => item.entry);
-    candidates.push(...orderedEntries);
+
+  const selectedGroup = orderedGroups[0];
+  const candidates = [];
+  if (selectedGroup.fallback) {
+    // Fallback providers use their own Referer, so only return candidates
+    // from the selected provider (they all share that provider's headers).
+    candidates.push(...orderEntries(selectedGroup));
+  } else {
+    // Keep Vidly's cross-provider failover; all Vidly providers share the
+    // same Referer/Origin pair.
+    for (const group of orderedGroups) {
+      if (group.fallback) continue;
+      candidates.push(...orderEntries(group));
+    }
   }
 
   // De-dupe while keeping the promoted provider order.
@@ -784,10 +1116,14 @@ async function resolveVidly({
     seen.add(candidate.url);
     unique.push(candidate);
   }
+  if (!unique.length) return null;
 
   const top = unique[0];
-  const selectedGroup = orderedGroups[0];
-  const captions = subtitleTracks(selectedGroup.rawStreams);
+  const captions = selectedGroup.fallback
+    ? Array.isArray(selectedGroup.captions)
+      ? selectedGroup.captions
+      : []
+    : subtitleTracks(selectedGroup.rawStreams);
 
   // Providers like Prism expose one MP4 file per resolution instead of an
   // adaptive HLS ladder. Return the selected language's other resolutions in
@@ -811,6 +1147,13 @@ async function resolveVidly({
           }))
       : [];
 
+  const requireReferer = selectedGroup.fallback
+    ? !!selectedGroup.requireReferer
+    : !top.noReferer;
+  const primaryNoReferer = selectedGroup.fallback
+    ? !!selectedGroup.primaryNoReferer
+    : !!top.noReferer;
+
   return {
     source: "vidly",
     server: "Vidly",
@@ -824,14 +1167,16 @@ async function resolveVidly({
       verified: true,
       ...(candidate.noReferer ? { noReferer: true } : {}),
     })),
-    referer: `${BASE}/`,
+    referer: selectedGroup.fallback
+      ? selectedGroup.referer || ""
+      : `${BASE}/`,
     captions,
     captionsUrl: "",
     forceProxy: false,
     // No-referer streams (e.g. Prism) must not be forced through the proxy:
     // `applyCorsDecision` probes them and lets CORS-open CDNs play directly.
-    requireReferer: !top.noReferer,
-    primaryNoReferer: !!top.noReferer,
+    requireReferer,
+    primaryNoReferer,
     sourceInfo: unique.map((candidate) => ({
       name: candidate.name,
       language: candidate.language,

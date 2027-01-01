@@ -1049,13 +1049,21 @@ app.get("/api/extract", async (req, res) => {
       return res.json(cached);
     }
     const vidlyDiagnostics = req.query.debug === "1" ? [] : null;
+    const queryTitle =
+      typeof req.query.title === "string" ? req.query.title.trim() : "";
+    const queryYear =
+      typeof req.query.year === "string" ? req.query.year.trim() : "";
     try {
+      const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
       const data = await resolveVidly({
         tmdb,
         type,
         season,
         episode,
-        lang: originalLang,
+        title: meta?.title || queryTitle,
+        year: meta?.year || queryYear,
+        lang: originalLang || meta?.originalLanguage || "",
+        originalLang: meta?.originalLanguage || originalLang,
         diag: vidlyDiagnostics,
       });
       if (!data) {
@@ -1160,9 +1168,20 @@ app.get("/api/extract", async (req, res) => {
     }
     try {
       const meta = await fetchTmdbMeta(tmdb, type).catch(() => null);
+      const effectiveLang = originalLang || meta?.originalLanguage || "";
       const { resolveChain } = require("./sources/chain.cjs");
       const { result, diagnostics, ms } = await resolveChain(
-        { tmdb, type, season, episode, title: meta?.title || "", year: meta?.year || "", exclude: excludeSources, lang: originalLang },
+        {
+          tmdb,
+          type,
+          season,
+          episode,
+          title: meta?.title || "",
+          year: meta?.year || "",
+          exclude: excludeSources,
+          lang: effectiveLang,
+          originalLang: meta?.originalLanguage || originalLang,
+        },
         {
           resolveNetnaija: resolveNetnaijaSource,
           resolveHdhub4uFn: resolveHdhub4u,
