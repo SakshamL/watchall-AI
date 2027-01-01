@@ -26,7 +26,7 @@
  * playback whenever the CDN permits it.
  */
 
-const { getText, UA } = require("./http.cjs");
+const { getText, request, UA } = require("./http.cjs");
 
 const BASE = (process.env.VIDLY_BASE || "https://vidly.pro").replace(/\/$/, "");
 const TIMEOUT_MS = Number(process.env.VIDLY_TIMEOUT_MS) || 9000;
@@ -37,6 +37,23 @@ const FALLBACKS_ENABLED = !/^(0|false|off|no)$/i.test(
 );
 const TOKEN_PATTERN = /\\"token\\":\\"([^\\"]+)\\"/;
 const KEYSTREAM = "vY7#qL2!mZ9@wK4$";
+
+// Vidly's default "Edge" provider serves HLS from api.rousav.tech. Its path
+// includes a two-digit shard (`/d/01/...`) assigned per title, which the site's
+// source API normally tells us. When that API is blocked (for example from
+// datacenter IPs), we can still reach the CDN directly and find the shard by
+// probing the small two-digit range. Keep the provider key overridable in case
+// Vidly rotates it.
+const ROUSAV_ORIGIN = "https://api.rousav.tech";
+const ROUSAV_KEY = String(
+  process.env.VIDLY_EDGE_KEY || "NQ13J1uS6iGQ3aHpw_OnKh"
+).trim();
+const ROUSAV_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+const EDGE_SHARD_MAX = 99;
+const EDGE_SCAN_BATCH = 24;
+const EDGE_TIMEOUT_MS = Number(process.env.VIDLY_EDGE_TIMEOUT_MS) || 5000;
+const EDGE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const edgeShardCache = new Map();
 
 function decodeBase64Url(value) {
   const normalized = String(value || "")
@@ -93,11 +110,19 @@ function decodeVidlyPayload(body) {
 }
 
 function normalizeQuality(value, url) {
-  const text = `${value || ""} ${url || ""}`;
+  const text = String(value || "");
   if (/4k|2160|uhd/i.test(text)) return 2160;
   const match = text.match(/(1440|1080|720|480|360|240)p?/i);
   if (match) return Number(match[1]);
-  return 0;
+  if (!url) return 0;
+  // Only trust explicit quality path segments in URLs; bare numbers can match
+  // unrelated parts such as a TMDB id (e.g. 27205 contains "720").
+  const urlText = String(url);
+  if (/\/4k\//i.test(urlText)) return 2160;
+  const urlMatch =
+    urlText.match(/\/(1440|1080|720|480|360|240)p?\//i) ||
+    urlText.match(/[\-_](1440|1080|720|480|360|240)p(?:[\-_.\/]|$)/i);
+  return urlMatch ? Number(urlMatch[1]) : 0;
 }
 
 function sourceType(type, url) {
@@ -162,6 +187,120 @@ async function fetchSources(path, token, query, provider, timeout) {
   }
 }
 
+function edgeHeaders() {
+  return {
+    "User-Agent": UA,
+    Referer: `${BASE}/`,
+    Origin: BASE,
+    Accept: "*/*",
+  };
+}
+
+function edgeStreamBase(query, shard) {
+  const id = Number(query.tmdb);
+  const bucket = String(id % 100).padStart(2, "0");
+  const root = `${ROUSAV_ORIGIN}/p/${ROUSAV_KEY}/d/${shard}`;
+  if (query.kind === "tv") {
+    const season = String(Number(query.season) || 1).padStart(2, "0");
+    const episode = String(Number(query.episode) || 1).padStart(2, "0");
+    return `${root}/tv/${bucket}/${id}/s${season}/e${episode}/v`;
+  }
+  return `${root}/movies/${bucket}/${id}/v`;
+}
+
+function edgeMainUrl(query, shard) {
+  return `${edgeStreamBase(query, shard)}/main/master.m3u8`;
+}
+
+function edgeFourKUrl(query, shard) {
+  return `${edgeStreamBase(query, shard)}/4k/master.m3u8`;
+}
+
+async function headEdge(url) {
+  try {
+    const response = await request(url, {
+      method: "HEAD",
+      headers: edgeHeaders(),
+      timeout: EDGE_TIMEOUT_MS,
+      maxRedirects: 0,
+    });
+    return response.status;
+  } catch {
+    return 0;
+  }
+}
+
+async function discoverEdgeShard(query) {
+  if (!ROUSAV_KEY || !ROUSAV_KEY_PATTERN.test(ROUSAV_KEY)) return "";
+  const cacheKey = `${query.kind}:${Number(query.tmdb)}`;
+  const cached = edgeShardCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    const status = await headEdge(edgeMainUrl(query, cached.shard));
+    if (status === 200) return cached.shard;
+  }
+
+  for (let start = 1; start <= EDGE_SHARD_MAX; start += EDGE_SCAN_BATCH) {
+    const end = Math.min(EDGE_SHARD_MAX, start + EDGE_SCAN_BATCH - 1);
+    const hit = await new Promise((resolve) => {
+      let pending = end - start + 1;
+      for (let value = start; value <= end; value += 1) {
+        const shard = String(value).padStart(2, "0");
+        headEdge(edgeMainUrl(query, shard)).then((status) => {
+          if (status === 200) {
+            resolve(shard);
+            return;
+          }
+          pending -= 1;
+          if (pending === 0) resolve("");
+        });
+      }
+    });
+    if (hit) {
+      edgeShardCache.set(cacheKey, {
+        shard: hit,
+        expiresAt: Date.now() + EDGE_CACHE_TTL_MS,
+      });
+      return hit;
+    }
+  }
+  return "";
+}
+
+async function resolveEdgeFallback({ tmdb, type = "movie", season, episode }) {
+  if (!/^\d{1,10}$/.test(String(tmdb || ""))) return null;
+  const query = {
+    kind: type === "tv" ? "tv" : "movie",
+    tmdb: Number(tmdb),
+    season: Number(season) || 1,
+    episode: Number(episode) || 1,
+  };
+  const shard = await discoverEdgeShard(query);
+  if (!shard) return null;
+
+  const streams = [
+    {
+      url: edgeMainUrl(query, shard),
+      type: "hls",
+      quality: "",
+      label: "Edge",
+    },
+  ];
+  if ((await headEdge(edgeFourKUrl(query, shard))) === 200) {
+    streams.push({
+      url: edgeFourKUrl(query, shard),
+      type: "hls",
+      quality: "4K",
+      label: "Edge 4K",
+    });
+  }
+
+  const group = collectStreams(
+    { provider: { id: "orbit", label: "Edge" }, servers: [], streams },
+    "Edge"
+  );
+  return group.entries.length ? group : null;
+}
+
 const LANGUAGE_PATTERNS = [
   ["hi", /\b(?:hi|hin|hindi)\b/i],
   ["en", /\b(?:en|eng|english)\b/i],
@@ -200,9 +339,22 @@ function playlistAudioLanguages(body) {
   return languages;
 }
 
+function playlistTopQuality(body) {
+  let top = 0;
+  if (!body) return top;
+  for (const line of String(body).split(/\r?\n/)) {
+    if (!/^#EXT-X-STREAM-INF:/i.test(line)) continue;
+    const match = line.match(/RESOLUTION=\d+x(\d+)/i);
+    if (match) top = Math.max(top, Number(match[1]) || 0);
+  }
+  return top;
+}
+
 async function probeStreamLanguages(entry) {
   if (!entry || entry.type !== "hls") return;
-  if (entry.languages.has("hi") && entry.languages.has("en")) return;
+  const needsProbe = !entry.languages.has("hi") || !entry.languages.has("en");
+  const needsQuality = !entry.quality;
+  if (!needsProbe && !needsQuality) return;
   try {
     const headers = { "User-Agent": UA };
     if (!entry.noReferer) {
@@ -211,6 +363,9 @@ async function probeStreamLanguages(entry) {
     }
     const response = await getText(entry.url, { headers, timeout: MANIFEST_MS });
     if (response.status !== 200) return;
+    const top = playlistTopQuality(response.body);
+    if (top > entry.quality) entry.quality = top;
+    if (!needsProbe) return;
     for (const code of playlistAudioLanguages(response.body)) {
       entry.languages.add(code);
     }
@@ -300,8 +455,7 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
 
   const kind = type === "tv" ? "tv" : "movie";
   const pagePath = pagePathFor({ tmdb, type: kind, season, episode });
-  const token = await fetchPageToken(pagePath);
-  if (!token) return null;
+  const token = await fetchPageToken(pagePath).catch(() => "");
 
   const query = {
     kind,
@@ -310,55 +464,61 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
     episode: Number(episode) || 1,
   };
 
-  const primary = await fetchSources(pagePath, token, query, "", TIMEOUT_MS);
-  if (!primary) return null;
+  const primary = token
+    ? await fetchSources(pagePath, token, query, "", TIMEOUT_MS).catch(() => null)
+    : null;
 
   const groups = [];
-  const primaryGroup = collectStreams(primary, "Vidly");
-  if (primaryGroup.entries.length) groups.push(primaryGroup);
-  // Probe the default provider while the backup providers are downloading.
-  const primaryProbes = Promise.all(
-    primaryGroup.entries.map((entry) => probeStreamLanguages(entry))
-  );
-
-  // Collect the site's own backup providers in parallel so the player can
-  // fail over between servers just like the embed does. Kept short: the default
-  // provider is already usable and alternates only enrich the fallback list.
-  const primaryId = String((primary.provider && primary.provider.id) || "");
-  const servers = Array.isArray(primary.servers) ? primary.servers : [];
+  let primaryProbes = Promise.resolve();
   let backupSlots = [];
-  if (FALLBACKS_ENABLED && FALLBACK_MS > 0 && servers.length) {
-    const backups = servers
-      .map((server) => String((server && server.id) || ""))
-      .filter((id) => id && id !== primaryId);
-    if (backups.length) {
-      const slots = new Array(backups.length).fill(null);
-      const tasks = backups.map((providerId, index) =>
-        fetchSources(pagePath, token, query, providerId, FALLBACK_MS)
-          .then((data) => {
-            if (!data) return;
-            const serverLabel =
-              (servers.find((server) => String(server.id) === backups[index]) || {}).label ||
-              backups[index];
-            const group = collectStreams(data, serverLabel);
-            if (!group.entries.length) return;
-            // Probe each provider's HLS masters as soon as it arrives so the
-            // manifest fetches overlap the backup API wait.
-            slots[index] = {
-              group,
-              ready: Promise.all(
-                group.entries.map((entry) => probeStreamLanguages(entry))
-              ),
-            };
-          })
-          .catch(() => {})
+  if (primary) {
+    const primaryGroup = collectStreams(primary, "Vidly");
+    if (primaryGroup.entries.length) {
+      groups.push(primaryGroup);
+      // Probe the default provider while the backup providers are downloading.
+      primaryProbes = Promise.all(
+        primaryGroup.entries.map((entry) => probeStreamLanguages(entry))
       );
+    }
 
-      await Promise.race([
-        Promise.allSettled(tasks),
-        new Promise((resolve) => setTimeout(resolve, FALLBACK_MS)),
-      ]);
-      backupSlots = slots.filter(Boolean);
+    // Collect the site's own backup providers in parallel so the player can
+    // fail over between servers just like the embed does. Kept short: the default
+    // provider is already usable and alternates only enrich the fallback list.
+    const primaryId = String((primary.provider && primary.provider.id) || "");
+    const servers = Array.isArray(primary.servers) ? primary.servers : [];
+    if (FALLBACKS_ENABLED && FALLBACK_MS > 0 && servers.length) {
+      const backups = servers
+        .map((server) => String((server && server.id) || ""))
+        .filter((id) => id && id !== primaryId);
+      if (backups.length) {
+        const slots = new Array(backups.length).fill(null);
+        const tasks = backups.map((providerId, index) =>
+          fetchSources(pagePath, token, query, providerId, FALLBACK_MS)
+            .then((data) => {
+              if (!data) return;
+              const serverLabel =
+                (servers.find((server) => String(server.id) === backups[index]) || {}).label ||
+                backups[index];
+              const group = collectStreams(data, serverLabel);
+              if (!group.entries.length) return;
+              // Probe each provider's HLS masters as soon as it arrives so the
+              // manifest fetches overlap the backup API wait.
+              slots[index] = {
+                group,
+                ready: Promise.all(
+                  group.entries.map((entry) => probeStreamLanguages(entry))
+                ),
+              };
+            })
+            .catch(() => {})
+        );
+
+        await Promise.race([
+          Promise.allSettled(tasks),
+          new Promise((resolve) => setTimeout(resolve, FALLBACK_MS)),
+        ]);
+        backupSlots = slots.filter(Boolean);
+      }
     }
   }
 
@@ -368,6 +528,22 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
   await Promise.all([primaryProbes, ...backupSlots.map((slot) => slot.ready)]);
   const backupGroups = backupSlots.map((slot) => slot.group);
   groups.push(...backupGroups);
+
+  // When Vidly's source API rejects the request (it blocks datacenter IPs at
+  // Cloudflare), fall back to Vidly's own Edge CDN. The CDN is reachable and
+  // only needs the per-title shard that discoverEdgeShard probes above.
+  if (!groups.length) {
+    const edgeGroup = await resolveEdgeFallback({
+      tmdb,
+      type: kind,
+      season: query.season,
+      episode: query.episode,
+    }).catch(() => null);
+    if (edgeGroup) {
+      groups.push(edgeGroup);
+      await Promise.all(edgeGroup.entries.map((entry) => probeStreamLanguages(entry)));
+    }
+  }
   if (!groups.length) return null;
 
   // Rank servers (providers) by their combined audio languages:
@@ -459,6 +635,7 @@ async function resolveVidly({ tmdb, type = "movie", season, episode } = {}) {
 
 module.exports = {
   resolveVidly,
+  resolveEdgeFallback,
   decodeVidlyPayload,
   VIDLY_BASE: BASE,
 };
