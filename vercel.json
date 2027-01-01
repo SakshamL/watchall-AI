@@ -5,6 +5,18 @@
   "regions": ["bom1"],
   "rewrites": [
     {
+      "source": "/vidly-edge",
+      "destination": "/api/edge/vidly"
+    },
+    {
+      "source": "/vidly-api/:path*",
+      "destination": "https://vidly.pro/api/:path*"
+    },
+    {
+      "source": "/vidly-page/:path*",
+      "destination": "https://vidly.pro/:path*"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api"
     },

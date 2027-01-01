@@ -797,6 +797,122 @@ app.use("/api/extract", (req, res, next) => {
   next();
 });
 
+app.get("/api/vidly-node-diag", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const out = {};
+  const base = "https://vidly.pro";
+  const pageUrl = `${base}/movie/27205`;
+  const browserLike = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  };
+  try {
+    const page = await getSourceText(pageUrl, { headers: browserLike, timeout: 15000 });
+    const token = (String(page.body || "").match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
+    out.page = {
+      status: page.status,
+      len: String(page.body || "").length,
+      token: !!token,
+      server: page.headers.server || "",
+      cfMitigated: page.headers["cf-mitigated"] || "",
+    };
+    const apiUrl = `${base}/api/sources?kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`;
+    const headerSets = {
+      adapter: {
+        "User-Agent": browserLike["User-Agent"],
+        Referer: pageUrl,
+        Origin: base,
+        Accept: "application/json, text/plain, */*",
+      },
+      browser: {
+        "User-Agent": browserLike["User-Agent"],
+        Referer: pageUrl,
+        Origin: base,
+        Accept: "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Storage-Access": "active",
+      },
+    };
+    out.api = {};
+    for (const [name, headers] of Object.entries(headerSets)) {
+      const r = await getSourceText(apiUrl, { headers, timeout: 15000 });
+      out.api[name] = {
+        status: r.status,
+        headers: {
+          server: r.headers.server || "",
+          cfRay: r.headers["cf-ray"] || "",
+          cfMitigated: r.headers["cf-mitigated"] || "",
+          contentType: r.headers["content-type"] || "",
+        },
+        len: String(r.body || "").length,
+        body: String(r.body || "").slice(0, 160),
+      };
+    }
+    const native = await fetch(apiUrl, {
+      headers: headerSets.adapter,
+      redirect: "manual",
+    });
+    const nativeBody = await native.text();
+    out.api.nativeFetch = {
+      status: native.status,
+      headers: {
+        server: native.headers.get("server") || "",
+        cfMitigated: native.headers.get("cf-mitigated") || "",
+        contentType: native.headers.get("content-type") || "",
+      },
+      len: nativeBody.length,
+      body: nativeBody.slice(0, 160),
+    };
+  } catch (error) {
+    out.error = error.message;
+  }
+  if (req.query.browser === "1") {
+    try {
+      const browser = await getBrowser();
+      const page = await browser.newPage();
+      try {
+        await page.setUserAgent(browserLike["User-Agent"]);
+        const nav = await page.goto(pageUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: 45000,
+        });
+        const html = await page.content();
+        const token = (html.match(/\\"token\\":\\"([^\\"]+)\\"/) || [])[1] || "";
+        const result = await page.evaluate(async (url) => {
+          try {
+            const r = await fetch(url, { cache: "no-store" });
+            const text = await r.text();
+            return {
+              status: r.status,
+              contentType: r.headers.get("content-type") || "",
+              len: text.length,
+              body: text.slice(0, 160),
+            };
+          } catch (e) {
+            return { error: String(e && e.message ? e.message : e) };
+          }
+        }, `${base}/api/sources?kind=movie&provider=&t=${encodeURIComponent(token)}&tmdb=27205`);
+        out.browser = {
+          navStatus: nav ? nav.status() : 0,
+          title: await page.title().catch(() => ""),
+          token: !!token,
+          api: result,
+        };
+      } finally {
+        await page.close().catch(() => {});
+        await browser.close().catch(() => {});
+      }
+    } catch (error) {
+      out.browserError = error.message;
+    }
+  }
+  res.json(out);
+});
+
 app.get("/api/extract", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const { tmdb, type = "movie", season, episode } = req.query;
