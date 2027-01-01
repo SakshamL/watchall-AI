@@ -161,12 +161,40 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     },
     timeout: TIMEOUT_MS,
   });
-  const config = parseConfig(pageResponse.body || "");
+  const pageBody = String(pageResponse.body || "");
+  const config = parseConfig(pageBody);
+  const titleMatch = pageBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch
+    ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 120)
+    : "";
+  const markerWords = [
+    "captcha",
+    "challenge",
+    "cloudflare",
+    "just a moment",
+    "attention required",
+    "verify",
+    "javascript",
+    "cookie",
+    "vpn",
+    "region",
+    "blocked",
+    "unavailable",
+    "not found",
+    "maintenance",
+    "forbidden",
+  ];
+  const lowerPage = pageBody.toLowerCase();
   note("page", {
     status: pageResponse.status,
-    length: String(pageResponse.body || "").length,
+    length: pageBody.length,
     config: !!config,
     token: !!(config && config.apiToken),
+    title,
+    markers: markerWords.filter((word) => lowerPage.includes(word)),
+    scripts: (pageBody.match(/<script/gi) || []).length,
+    contentType: String(pageResponse.headers["content-type"] || ""),
+    server: String(pageResponse.headers["server"] || ""),
   });
   if (pageResponse.status !== 200 || !pageResponse.body) return null;
   if (!config || !config.apiToken) return null;
