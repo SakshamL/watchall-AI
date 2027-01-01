@@ -164,7 +164,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
   const pageBody = String(pageResponse.body || "");
   const config = parseConfig(pageBody);
   const titleMatch = pageBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch
+  const pageTitle = titleMatch
     ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 120)
     : "";
   const markerWords = [
@@ -190,7 +190,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     length: pageBody.length,
     config: !!config,
     token: !!(config && config.apiToken),
-    title,
+    title: pageTitle,
     markers: markerWords.filter((word) => lowerPage.includes(word)),
     scripts: (pageBody.match(/<script/gi) || []).length,
     contentType: String(pageResponse.headers["content-type"] || ""),
