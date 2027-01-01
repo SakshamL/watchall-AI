@@ -439,18 +439,22 @@ function vaPhotoPrefixBytes(url) {
   return bytes > 0 && bytes < 50_000_000 ? bytes : 0;
 }
 
-// VaPlayer /plp/ playlists require the host token on every request. Child
-// URLs are relative paths without a query, so carry the parent's token onto
-// same-origin /plp/ and /staticp/ children while rewriting.
+// VaPlayer /plp/ and /plac/ playlists require the host token (or cast token)
+// on every request. Child URLs are relative paths without a query, so carry
+// the parent's token onto same-origin /plp/, /staticp/, /plac/ and /plc/
+// children while rewriting.
 function withInheritedStreamToken(absolute, baseUrl) {
   try {
     const parent = new URL(baseUrl);
-    const token = parent.searchParams.get("token");
-    if (!token) return absolute;
     const child = new URL(absolute);
     if (child.origin !== parent.origin) return absolute;
-    if (!/^\/(?:plp|staticp)\//.test(child.pathname)) return absolute;
-    if (!child.searchParams.get("token")) child.searchParams.set("token", token);
+    if (!/^\/(?:plp|staticp|plac|plc)\//.test(child.pathname)) return absolute;
+    for (const key of ["token", "cast_token"]) {
+      const value = parent.searchParams.get(key);
+      if (value && !child.searchParams.get(key)) {
+        child.searchParams.set(key, value);
+      }
+    }
     return child.toString();
   } catch {
     return absolute;

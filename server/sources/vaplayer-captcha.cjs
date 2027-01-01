@@ -239,13 +239,14 @@ function solveRotate(bgImage, circleImage, config) {
   return { value: Math.round(bestAngle * 100) / 100, score: bestScore };
 }
 
-async function solveVaPlayerGate({
+async function solveVaPlayerChallenge({
   src,
   gateConfig,
   htmlHeaders,
   referer,
   timeoutMs = 12000,
   note = () => {},
+  castOnly = false,
 }) {
   const jar = new CookieJar();
   jar.absorb(htmlHeaders);
@@ -416,6 +417,15 @@ async function solveVaPlayerGate({
       return null;
     }
 
+    if (castOnly) {
+      return {
+        captchaToken: String(verified.token),
+        jar,
+        playerOrigin,
+        apiUrl,
+      };
+    }
+
     let pass = "";
     try {
       const passResponse = await request(verifyUrl, {
@@ -475,7 +485,7 @@ async function solveVaPlayerGate({
         config: /const\s+CONFIG\s*=/.test(body),
       });
       if (/const\s+CONFIG\s*=/.test(body)) {
-        return { status: pageResponse.status, body };
+        return { status: pageResponse.status, body, cookie: jar.header() };
       }
     } catch (error) {
       note("captcha", {
@@ -490,4 +500,66 @@ async function solveVaPlayerGate({
   return null;
 }
 
-module.exports = { solveVaPlayerGate };
+async function solveVaPlayerGate(options) {
+  return solveVaPlayerChallenge({ ...options, castOnly: false });
+}
+
+/**
+ * Solve the player captcha and exchange it for a short-lived cast api_token.
+ * The token is then traded at each stream host's /generate_cast.php for a
+ * 4-hour cast_token that works from any IP (the provider's own cast flow).
+ */
+async function solveVaPlayerCastToken({
+  src,
+  htmlHeaders,
+  castVerify,
+  castTicket,
+  timeoutMs = 12000,
+  note = () => {},
+}) {
+  if (!castTicket) return "";
+  const challenge = await solveVaPlayerChallenge({
+    src,
+    gateConfig: { type: "slide", api: "/embed_player_va/captcha/api.php" },
+    htmlHeaders,
+    timeoutMs,
+    note,
+    castOnly: true,
+  });
+  if (!challenge || !challenge.captchaToken) return "";
+  const verifyUrl = new URL(
+    String(castVerify || "/embed_player_va/captcha/verify_cast.php"),
+    `${challenge.playerOrigin}/`
+  ).toString();
+  try {
+    const response = await request(verifyUrl, {
+      method: "POST",
+      headers: {
+        "User-Agent": UA,
+        Referer: src,
+        Origin: challenge.playerOrigin,
+        Accept: "*/*",
+        "Content-Type": "application/x-www-form-urlencoded",
+        ...(challenge.jar.header() ? { Cookie: challenge.jar.header() } : {}),
+      },
+      data: new URLSearchParams({
+        token: challenge.captchaToken,
+        cast_ticket: String(castTicket),
+      }).toString(),
+      timeout: timeoutMs,
+      validateStatus: () => true,
+    });
+    const json = parseJsonResponse(response.data);
+    const castApiToken =
+      json && json.success
+        ? String(json.castApiToken || json.cast_api_token || json.token || "")
+        : "";
+    note("castGate", { status: response.status, ok: !!castApiToken });
+    return castApiToken;
+  } catch (error) {
+    note("castGate", { status: 0, ok: false, error: error.code || "error" });
+    return "";
+  }
+}
+
+module.exports = { solveVaPlayerGate, solveVaPlayerCastToken };

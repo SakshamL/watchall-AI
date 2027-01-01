@@ -18,7 +18,10 @@
  */
 
 const { getJson, getText, request, UA } = require("./http.cjs");
-const { solveVaPlayerGate } = require("./vaplayer-captcha.cjs");
+const {
+  solveVaPlayerGate,
+  solveVaPlayerCastToken,
+} = require("./vaplayer-captcha.cjs");
 
 const BASE = (process.env.VAPLAYER_BASE || "https://vaplayer.ru").replace(/\/$/, "");
 const TIMEOUT_MS = Number(process.env.VAPLAYER_TIMEOUT_MS) || 12000;
@@ -174,6 +177,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
   });
   let pageBody = String(pageResponse.body || "");
   let pageStatus = pageResponse.status;
+  let pageCookie = "";
   let config = parseConfig(pageBody);
   note("page", {
     status: pageStatus,
@@ -199,6 +203,7 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
       if (solvedPage && solvedPage.body) {
         pageBody = solvedPage.body;
         pageStatus = solvedPage.status;
+        pageCookie = solvedPage.cookie || "";
         config = parseConfig(pageBody);
         note("pageSolved", {
           status: pageStatus,
@@ -287,8 +292,98 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
   note("decrypt", { ok: true, count: streamUrls.length });
   if (!streamUrls.length) return null;
 
-  // 6. Trade gen_token for one IP-bound host token per stream origin.
+  // 6. Build playback URLs.
+  //
+  // The /generate.php host token is bound to the caller's IP /24. Serverless
+  // hosts (Vercel) rotate outbound IPs between the extraction invocation and
+  // later proxy requests, so that token returns 403 when the player actually
+  // fetches the manifest. The provider's own cast flow solves this: a captcha
+  // grants a short-lived cast api_token, which each stream host trades at
+  // /generate_cast.php for a 4-hour cast_token that works from any IP. Prefer
+  // cast URLs (/plac/<P>/master.m3u8?cast_token=...) and fall back to the
+  // IP-bound host token only when the cast flow is unavailable.
   const genToken = String(payload.gen_token || config.apiToken || "");
+  const castUrls = Array.isArray(payload.data.cast_urls)
+    ? payload.data.cast_urls
+    : Array.isArray(payload.cast_urls)
+      ? payload.cast_urls
+      : [];
+  const streamIdFor = (parsed) => {
+    const match = /^\/plp\/([A-Za-z0-9_-]{40,160})(?:\/|$)/.exec(parsed.pathname);
+    return match ? match[1] : "";
+  };
+  const origins = [];
+  const streamIdsByOrigin = new Map();
+  for (const rawStream of streamUrls) {
+    let parsed;
+    try {
+      parsed = new URL(rawStream);
+    } catch {
+      continue;
+    }
+    if (!/^https?:$/.test(parsed.protocol)) continue;
+    if (!origins.includes(parsed.origin)) origins.push(parsed.origin);
+    const streamId = streamIdFor(parsed);
+    if (!streamId) continue;
+    const ids = streamIdsByOrigin.get(parsed.origin) || [];
+    if (!ids.includes(streamId) && ids.length < 8) ids.push(streamId);
+    streamIdsByOrigin.set(parsed.origin, ids);
+  }
+
+  let castApiToken = "";
+  if (config.castGate && config.castTicket) {
+    castApiToken = await solveVaPlayerCastToken({
+      src,
+      htmlHeaders: pageCookie
+        ? { "set-cookie": pageCookie }
+        : pageResponse.headers,
+      castVerify: config.castVerify,
+      castTicket: config.castTicket,
+      timeoutMs: TIMEOUT_MS,
+      note,
+    });
+  }
+
+  const castTokensByOrigin = new Map();
+  if (castApiToken) {
+    for (const origin of origins) {
+      const ids = streamIdsByOrigin.get(origin) || [];
+      try {
+        const castQuery = ids.length
+          ? `&p=${encodeURIComponent(ids.join(","))}`
+          : "";
+        const castResponse = await getText(
+          `${origin}/generate_cast.php?api_token=${encodeURIComponent(
+            castApiToken
+          )}${castQuery}`,
+          {
+            headers: {
+              "User-Agent": UA,
+              Referer: `${playerOrigin}/`,
+              Origin: playerOrigin,
+              Accept: "*/*",
+            },
+            timeout: TIMEOUT_MS,
+          }
+        );
+        const castToken =
+          castResponse.status === 200 ? parseToken(castResponse.body) : "";
+        if (castToken) castTokensByOrigin.set(origin, castToken);
+        note("castToken", {
+          status: castResponse.status,
+          ok: !!castToken,
+          streams: ids.length,
+        });
+      } catch (error) {
+        note("castToken", {
+          status: 0,
+          ok: false,
+          error: error.code || "error",
+        });
+      }
+    }
+  }
+
   const tokensByOrigin = new Map();
   const playable = [];
   let originIndex = 0;
@@ -301,6 +396,33 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     }
     if (!/^https?:$/.test(parsed.protocol)) continue;
     const origin = parsed.origin;
+
+    const castToken = castTokensByOrigin.get(origin);
+    if (castToken) {
+      let castUrl = "";
+      const streamId = streamIdFor(parsed);
+      if (streamId) {
+        castUrl = `${origin}/plac/${streamId}/master.m3u8?cast_token=${encodeURIComponent(
+          castToken
+        )}`;
+      } else {
+        const matched = castUrls.find((item) => {
+          try {
+            return new URL(String(item)).origin === origin;
+          } catch {
+            return false;
+          }
+        });
+        if (matched) {
+          const stamped = new URL(String(matched));
+          stamped.searchParams.set("cast_token", castToken);
+          castUrl = stamped.toString();
+        }
+      }
+      if (castUrl && !playable.includes(castUrl)) playable.push(castUrl);
+      continue;
+    }
+
     let hostToken = tokensByOrigin.get(origin);
     if (hostToken === undefined) {
       hostToken = "";
@@ -342,7 +464,10 @@ async function resolveVaPlayer({ tmdb, type = "movie", season, episode } = {}, d
     const url = stamped.toString();
     if (!playable.includes(url)) playable.push(url);
   }
-  note("playable", { count: playable.length });
+  note("playable", {
+    count: playable.length,
+    cast: castTokensByOrigin.size,
+  });
   if (!playable.length) return null;
 
   const rawSubs = Array.isArray(payload.default_subs)
