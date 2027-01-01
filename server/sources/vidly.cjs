@@ -183,55 +183,102 @@ async function fetchSources(path, token, query, provider, timeout, diag) {
     params.set("e", String(query.episode));
   }
 
-  const url = `${BASE}/api/sources?${params.toString()}`;
+  const queryString = params.toString();
+  const url = `${BASE}/api/sources?${queryString}`;
   const headers = {
     "User-Agent": UA,
     Referer: `${BASE}${path}`,
     Origin: BASE,
     Accept: "application/json, text/plain, */*",
   };
+  const attempts = [{ label: "default", url, headers }];
+  if (/^https:\/\/vidly\.pro$/i.test(BASE)) {
+    const browserHeaders = {
+      ...headers,
+      "Sec-Fetch-Site": "same-origin",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Dest": "empty",
+      "Accept-Language": "en-US,en;q=0.9",
+    };
+    attempts.push({
+      label: "browser",
+      url,
+      headers: browserHeaders,
+    });
+    attempts.push({
+      label: "minimal",
+      url,
+      headers: { "User-Agent": UA, Accept: "application/json, text/plain, */*" },
+    });
+    attempts.push({
+      label: "www",
+      url: `https://www.vidly.pro/api/sources?${queryString}`,
+      headers: { ...browserHeaders, Origin: "https://www.vidly.pro" },
+    });
+  }
 
-  try {
-    let response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
-    // The API occasionally answers 503 under load; one quick retry is enough.
-    if (response.status === 503) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      response = await getText(url, { headers, timeout: timeout || TIMEOUT_MS });
-    }
-    if (diag) {
-      diag.push({
-        step: "sources",
-        provider: provider || "default",
-        status: response.status,
-        bytes: String(response.body || "").length,
-        cfCache: response.headers?.["cf-cache-status"] || "",
-        server: response.headers?.server || "",
-      });
-    }
-    if (response.status !== 200 || !response.body) return null;
+  let lastError = null;
+  for (const attempt of attempts) {
     try {
-      return decodeVidlyPayload(response.body);
-    } catch (error) {
-      if (diag) {
-        diag.push({
-          step: "decode",
-          provider: provider || "default",
-          error: String(error?.message || error).slice(0, 120),
-          sample: String(response.body || "").slice(0, 48),
+      let response = await getText(attempt.url, {
+        headers: attempt.headers,
+        timeout: timeout || TIMEOUT_MS,
+      });
+      // The API occasionally answers 503 under load; one quick retry is enough.
+      if (response.status === 503) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        response = await getText(attempt.url, {
+          headers: attempt.headers,
+          timeout: timeout || TIMEOUT_MS,
         });
       }
-      return null;
+      if (diag) {
+        const bodyText = String(response.body || "");
+        diag.push({
+          step: "sources",
+          attempt: attempt.label,
+          provider: provider || "default",
+          status: response.status,
+          bytes: bodyText.length,
+          cfCache: response.headers?.["cf-cache-status"] || "",
+          server: response.headers?.server || "",
+          contentType: response.headers?.["content-type"] || "",
+          cfMitigated: response.headers?.["cf-mitigated"] || "",
+          ray: response.headers?.["cf-ray"] || "",
+          setCookie: !!response.headers?.["set-cookie"],
+          ...(response.status !== 200
+            ? { snippet: bodyText.replace(/\s+/g, " ").slice(0, 220) }
+            : {}),
+        });
+      }
+      if (response.status !== 200 || !response.body) continue;
+      try {
+        return decodeVidlyPayload(response.body);
+      } catch (error) {
+        if (diag) {
+          diag.push({
+            step: "decode",
+            attempt: attempt.label,
+            provider: provider || "default",
+            error: String(error?.message || error).slice(0, 120),
+            sample: String(response.body || "").slice(0, 48),
+          });
+        }
+      }
+    } catch (error) {
+      lastError = error;
+      if (diag) {
+        diag.push({
+          step: "sources",
+          attempt: attempt.label,
+          provider: provider || "default",
+          error: String(error?.message || error).slice(0, 160),
+        });
+      }
     }
-  } catch (error) {
-    if (diag) {
-      diag.push({
-        step: "sources",
-        provider: provider || "default",
-        error: String(error?.message || error).slice(0, 160),
-      });
-    }
-    throw error;
   }
+  if (lastError) throw lastError;
+  return null;
 }
 
 function edgeHeaders() {
